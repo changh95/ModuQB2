@@ -1352,7 +1352,8 @@ static inline void sparse_attn_bf16_batch_avx512(const uint16_t *q_bf16_all, uin
                                                  const uint16_t *ckv_bf16, const uint32_t *sel_rows,
                                                  const uint32_t *n_sel, uint32_t sel_stride,
                                                  const float *sinks_64, const float *const *cs_per_tok,
-                                                 uint16_t *o_bf16_all) {
+                                                 uint16_t *o_bf16_all,
+                                                 const uint16_t *const *ckv_bf16_per_tok = nullptr) {
     constexpr uint32_t kHg = 8u;
     constexpr uint32_t kGroups = kHeads / kHg; // 8 groups per token -> 8..48 jobs across 8 Zen 5 physical cores
     const uint32_t total_jobs = T * kGroups;
@@ -1379,8 +1380,9 @@ static inline void sparse_attn_bf16_batch_avx512(const uint16_t *q_bf16_all, uin
             f32_to_bf16_avx512(qt, qb[hh] + (kHeadDim - kRopeDim), kRopeDim);
         }
 
+        const uint16_t *const ckv_t = ckv_bf16_per_tok ? ckv_bf16_per_tok[t] : ckv_bf16;
         const uint32_t nw = n_win[t];
-        const uint32_t ns = n_sel ? n_sel[t] : 0u;
+        const uint32_t ns = (n_sel && sel_rows && ckv_t) ? n_sel[t] : 0u;
         const uint32_t ntot = nw + ns;
         const uint16_t *const *wptrs = win_rows_ptrs + size_t(t) * max_win_per_tok;
         const uint32_t *srows = sel_rows ? (sel_rows + size_t(t) * sel_stride) : nullptr;
@@ -1388,7 +1390,7 @@ static inline void sparse_attn_bf16_batch_avx512(const uint16_t *q_bf16_all, uin
         // Build unified KV row pointer list once (<= 640 ptrs = 5 KiB L1D)
         const uint16_t *kv_ptrs[kWindow + kIdxTopK + 16u];
         for (uint32_t i = 0; i < nw; ++i) kv_ptrs[i] = wptrs[i];
-        for (uint32_t i = 0; i < ns; ++i) kv_ptrs[nw + i] = ckv_bf16 + size_t(srows[i]) * kHeadDim;
+        for (uint32_t i = 0; i < ns; ++i) kv_ptrs[nw + i] = ckv_t + size_t(srows[i]) * kHeadDim;
 
         // 2. MQA-Shared Q·K^T: read each KV row ONCE and dot against all 8 Q heads simultaneously!
         alignas(64) float sc[kHg][kWindow + kIdxTopK + 16u];

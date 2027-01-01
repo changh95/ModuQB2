@@ -123,6 +123,22 @@ build/test-gsq-rco-v2: tests/test_gsq_rco_v2.cpp engine/quant/gsq_rco_v2.h engin
 build/test-m6-topology-ttc: tests/test_m6_topology_ttc.cpp engine/models/topology_ttc.h engine/models/loop_graph.h engine/models/roster_specs.h engine/models/model_spec.h engine/kv/kv_arena.h | build
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_m6_topology_ttc.cpp $(LDFLAGS)
 
+# Device-free Live TaSQ-128 Two-Stage Sparse Indexer (18 B/row, 32K..1M) recall & latency suite
+build/test-tasq-live: tests/test_tasq_live_indexer.cpp engine/kv/tasq_live_indexer.h engine/kv/kv_fp4.h engine/host/cpu_simd.h | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_tasq_live_indexer.cpp $(LDFLAGS)
+
+# Device-free DS4.1 Continuous Batching (B=1..32) + M5 RcoAsym + SFPU SITU/ReLU2 + per-slot Top64 unit tests
+build/test-ds41-cb: tests/test_ds41_cb_unit.cpp engine/kv/kv_fp4.h engine/host/cpu_simd.h engine/host/tp4_pool.h build/bh_gsq_quant.o | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_ds41_cb_unit.cpp build/bh_gsq_quant.o $(LDFLAGS)
+
+# Device-free NemoChonk-Nano-95B (GDP Householder-3, 3-stream Wide Residual, ReLU2-clamp16, Indexer) math unit tests
+build/test-nemochonk-math: tests/test_nemochonk_math.cpp engine/models/nemochonk_engine.h $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_nemochonk_math.cpp $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(LDFLAGS)
+
+# Device-free Hy4.1-Flash (4-stream iHC, DDR5 Engram hash/gate, kpool=4 Indexer, Gated-MLA) math unit tests
+build/test-hy41-math: tests/test_hy41_math.cpp engine/models/hy41_engine.h $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_hy41_math.cpp $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(LDFLAGS)
+
 # Wave 4A Inkling-2-Mini (26.4B, 24L->48 visits 12L x 3 Looped) 4-chip Blackhole silicon runner
 build/bench-inkling2-silicon: tests/bench_inkling2_silicon.cpp engine/models/inkling2_adapter.h engine/models/loop_graph.h engine/models/roster_specs.h engine/kv/loop_vq.h $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(FW_INC) | build
 	$(CXX) $(CXXFLAGS) -o $@ tests/bench_inkling2_silicon.cpp $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(LDFLAGS)
@@ -134,11 +150,13 @@ firmware:
 bench:
 	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon build/bench-erisc-ring build/bench-m5-cycles
 
-test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv build/test-gsq-rco-v2 build/test-m6-topology-ttc
+test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv build/test-gsq-rco-v2 build/test-m6-topology-ttc build/test-tasq-live build/test-ds41-cb build/test-nemochonk-math build/test-hy41-math
 	$(MAKE) -C $(RUNTIME_DIR) test
 	$(MAKE) -C runtime/x280 all check
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-kv-engine
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-tasq-live
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-ds41-cb
 	./build/test-tier-manager
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-spec-engine
 	./build/test-x280-plane
@@ -146,7 +164,10 @@ test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/tes
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-m4-kv
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-gsq-rco-v2
 	./build/test-m6-topology-ttc
+	./build/test-nemochonk-math
+	./build/test-hy41-math
 	python3 tests/test_server.py
+	python3 tests/test_eval_suite.py
 
 clean:
 	rm -rf build && $(MAKE) -C $(RUNTIME_DIR) clean

@@ -52,6 +52,7 @@ struct ExpertPoolLayout {
     uint32_t n_ff = 0;
     uint32_t n_embd = 0;
     uint32_t fmt = 0;
+    uint32_t dn_fmt = 0; // 0 => same as fmt; >0 => M5 asymmetric (GU, DN) RCO format!
     uint64_t pool_base = 0;
     uint32_t slot_stride = 0;
     uint32_t max_slots = 0;
@@ -109,7 +110,8 @@ public:
     uint64_t dram_used_bytes() const;
     ExpertPoolLayout init_expert_pool(uint32_t run_gu, uint32_t run_dn, uint32_t n_ff, uint32_t n_embd,
                                       uint32_t fmt, uint64_t pool_base_per_ch = 768ull * 1024ull * 1024ull,
-                                      uint64_t pool_limit_per_ch = BH_DRAM_CHANNEL_BYTES);
+                                      uint64_t pool_limit_per_ch = BH_DRAM_CHANNEL_BYTES,
+                                      bool single_up = false, uint32_t dn_fmt = 0u);
     void write_expert_slot(const ExpertPoolLayout &pool, uint32_t slot,
                            const uint8_t *gu_strips, const uint8_t *dn_strips);
     MatrixPoolLayout init_matrix_pool(uint32_t run_a, uint32_t n_a, uint32_t k_a,
@@ -151,11 +153,11 @@ public:
     void exec_moe_layer(const uint16_t *x_bf16, uint32_t num_tokens, uint32_t k_in,
                         const BhMoeExpertEntry *entries, uint32_t num_experts,
                         float *y_out_f32, uint32_t out_rows,
-                        bool accum_add = false, float swiglu_limit = 10.0f);
+                        bool accum_add = false, float swiglu_limit = 10.0f, uint32_t act_flags = 0u);
     void exec_moe_layer_bf16(const uint16_t *x_bf16, uint32_t num_tokens, uint32_t k_in,
                              const BhMoeExpertEntry *entries, uint32_t num_experts,
                              uint16_t *y_out_bf16, uint32_t out_rows,
-                             float swiglu_limit = 10.0f);
+                             float swiglu_limit = 10.0f, uint32_t act_flags = 0u);
     void exec_prefill_moe_layer_bf16(uint64_t dram_scratch_base, uint64_t dram_scratch_bytes,
                                      const uint16_t *x_bf16, uint32_t num_tokens, uint32_t k_in,
                                      const BhPrefillMoeEntry *entries, uint32_t num_experts,

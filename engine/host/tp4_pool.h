@@ -35,6 +35,7 @@ static constexpr uint32_t kChips = 4u;
 
 enum class ExpertMode {
     Hybrid,       // HOT BFP2_b (2.50 bpw) + COLD BH-TQ1_75 (1.75 bpw) -> 100% GDDR6 (0 CPU expert lane)
+    RcoAsym,      // M5 Asymmetric RCO: HOT (GU=BFP2_b, DN=BFP4_b 19.4dB) + COLD (GU=TQ1_75, DN=TQ1_75) -> 100% GDDR6
     Bfp4Tq1,      // HOT BFP4_b (4.50 bpw) + COLD BH-TQ1_75 (1.75 bpw) -> 100% GDDR6 (0 CPU expert lane)
     Bfp4Offload,  // HOT BFP4_b + WARM BFP2_b + Host CPU/RAM AVX-512 exact GGUF Cold Offload
     Iq3Offload,   // HOT BFP4_b + WARM BH-IQ3 (3.75 bpw, 16.22 dB) + Host CPU/RAM AVX-512 exact GGUF Cold Offload
@@ -43,6 +44,7 @@ enum class ExpertMode {
 static inline const char *expert_mode_name(ExpertMode m) {
     switch (m) {
         case ExpertMode::Hybrid:      return "hybrid(BFP2+TQ1_75)";
+        case ExpertMode::RcoAsym:     return "rco-asym(HOT:GU2/DN4+COLD:TQ1)";
         case ExpertMode::Bfp4Tq1:     return "bfp4-tq1(BFP4+TQ1_75)";
         case ExpertMode::Bfp4Offload: return "bfp4-offload(BFP4+BFP2+CPU)";
         case ExpertMode::Iq3Offload:  return "iq3-offload(BFP4+IQ3+CPU)";
@@ -243,22 +245,25 @@ public:
     // Computes exact slot counts for `hot_fmt` and `cold_fmt` to pack `total_experts` (up to `vram_budget_pct` of pool).
     void init_expert_pools(uint32_t total_experts, uint32_t n_ff_chip, uint32_t n_embd,
                            uint32_t hot_fmt, uint32_t cold_fmt, uint32_t vram_budget_pct,
-                           uint32_t &out_n_hot, uint32_t &out_n_cold) {
+                           uint32_t &out_n_hot, uint32_t &out_n_cold, bool single_up = false,
+                           uint32_t hot_dn_fmt = 0u, uint32_t cold_dn_fmt = 0u) {
         hot_fmt_ = hot_fmt;
         cold_fmt_ = cold_fmt;
+        const uint32_t eff_hot_dn = (hot_dn_fmt != 0u) ? hot_dn_fmt : hot_fmt;
+        const uint32_t eff_cold_dn = (cold_dn_fmt != 0u) ? cold_dn_fmt : cold_fmt;
         const uint64_t pool_base = (max_dense_dram_per_ch() + 4095ull) & ~4095ull;
         const uint64_t full_avail = (kPrefillScratchBase > pool_base) ? (kPrefillScratchBase - pool_base) : 0ull;
         const uint64_t usable = (full_avail * std::clamp<uint32_t>(vram_budget_pct, 5u, 100u)) / 100ull;
         const uint64_t pool_limit = pool_base + usable;
 
         // Probe per-slot stride for both formats on chip 0
-        auto probe_hot = devs_[0]->init_expert_pool(kRunHotGu, kRunHotDn, n_ff_chip, n_embd, hot_fmt, pool_base, pool_limit);
-        auto probe_cold = devs_[0]->init_expert_pool(kRunColdGu, kRunColdDn, n_ff_chip, n_embd, cold_fmt, pool_base, pool_limit);
+        auto probe_hot = devs_[0]->init_expert_pool(kRunHotGu, kRunHotDn, n_ff_chip, n_embd, hot_fmt, pool_base, pool_limit, single_up, eff_hot_dn);
+        auto probe_cold = devs_[0]->init_expert_pool(kRunColdGu, kRunColdDn, n_ff_chip, n_embd, cold_fmt, pool_base, pool_limit, single_up, eff_cold_dn);
         const uint64_t s_hot = probe_hot.slot_stride;
         const uint64_t s_cold = probe_cold.slot_stride;
 
         uint32_t n_hot = 0, n_cold = 0;
-        if (hot_fmt == cold_fmt) {
+        if (hot_fmt == cold_fmt && eff_hot_dn == eff_cold_dn) {
             n_hot = std::min<uint32_t>(total_experts, uint32_t(usable / s_hot));
             n_cold = 0;
         } else if (uint64_t(total_experts) * s_hot <= usable) {
@@ -270,8 +275,6 @@ public:
             n_hot = (s_hot > s_cold) ? std::min<uint32_t>(total_experts, uint32_t(surplus / (s_hot - s_cold))) : 0u;
             n_cold = total_experts - n_hot;
         } else {
-            // Higher-precision or capped-VRAM mode: reserve ~25% of usable space for HOT, fill rest with COLD/WARM;
-            // remainder stays on Host RAM CPU AVX-512 offload lane!
             const uint64_t hot_bytes = (usable * 25ull) / 100ull;
             n_hot = std::min<uint32_t>(total_experts, uint32_t(hot_bytes / s_hot));
             const uint64_t rem_bytes = (usable > uint64_t(n_hot) * s_hot + 4096ull) ? (usable - uint64_t(n_hot) * s_hot - 4096ull) : 0ull;
@@ -281,10 +284,10 @@ public:
         const uint64_t hot_end = ((pool_base + uint64_t(n_hot) * s_hot) + 4095ull) & ~4095ull;
         pool_.run([&](uint32_t c) {
             if (n_hot > 0u) {
-                hot_pools_[c] = devs_[c]->init_expert_pool(kRunHotGu, kRunHotDn, n_ff_chip, n_embd, hot_fmt, pool_base, hot_end);
+                hot_pools_[c] = devs_[c]->init_expert_pool(kRunHotGu, kRunHotDn, n_ff_chip, n_embd, hot_fmt, pool_base, hot_end, single_up, eff_hot_dn);
             }
             if (n_cold > 0u) {
-                cold_pools_[c] = devs_[c]->init_expert_pool(kRunColdGu, kRunColdDn, n_ff_chip, n_embd, cold_fmt, hot_end, pool_limit);
+                cold_pools_[c] = devs_[c]->init_expert_pool(kRunColdGu, kRunColdDn, n_ff_chip, n_embd, cold_fmt, hot_end, pool_limit, single_up, eff_cold_dn);
             }
         });
         out_n_hot = n_hot;
@@ -444,9 +447,9 @@ public:
                               uint32_t T, uint16_t *logits_bf16_opt, uint32_t *greedy_out) {
         const size_t need = size_t(T) * out_rows_chip;
         for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
-        std::array<std::array<float, 16u>, kChips> c_val{};
-        std::array<std::array<uint32_t, 16u>, kChips> c_idx{};
-        const bool par_argmax = (greedy_out != nullptr && T <= 16u);
+        std::array<std::array<float, 32u>, kChips> c_val{};
+        std::array<std::array<uint32_t, 32u>, kChips> c_idx{};
+        const bool par_argmax = (greedy_out != nullptr && T <= 32u);
         pool_.run([&](uint32_t c) {
             devs_[c]->exec_run_batch_bf16(run_id, x_bf16, k, sc_out_[c].data(), out_rows_chip, T);
             if (par_argmax) {
@@ -601,8 +604,8 @@ public:
                              TopKLogits64 *top64_out) {
         const size_t need = size_t(T) * out_rows_chip;
         for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
-        std::array<std::array<TopKLogits64, 16u>, kChips> c_top{};
-        const uint32_t n_t = std::min(T, 16u);
+        std::array<std::array<TopKLogits64, 32u>, kChips> c_top{};
+        const uint32_t n_t = std::min(T, 32u);
         pool_.run([&](uint32_t c) {
             devs_[c]->exec_run_batch_bf16(run_id, x_bf16, k, sc_out_[c].data(), out_rows_chip, n_t);
             for (uint32_t t = 0u; t < n_t; ++t) {
@@ -613,6 +616,76 @@ public:
         for (uint32_t t = 0u; t < n_t; ++t) {
             std::array<TopKLogits64, kChips> shards{c_top[0][t], c_top[1][t], c_top[2][t], c_top[3][t]};
             top64_out[t] = merge_4chip_top64(shards, out_rows_chip, top_p, top_k, min_p);
+        }
+    }
+
+    // M6 Production Continuous Batching: 4-chip parallel LM Head with PER-SLOT independent sampling parameters!
+    // Each slot b in [0..T-1] can have its own temperature (0=greedy, >0=sampled), top_p, top_k, min_p, and rep_penalty!
+    void exec_head_per_slot_tp4(uint32_t run_id, const uint16_t *x_bf16, uint32_t k, uint32_t out_rows_chip,
+                                uint32_t T,
+                                const float *temps, const float *top_ps, const uint32_t *top_ks, const float *min_ps,
+                                const float *rep_pens, const std::vector<int32_t> *const *hist_ptrs,
+                                uint32_t *greedy_out, TopKLogits64 *top64_out) {
+        const uint32_t n_t = std::min(T, 32u);
+        const size_t need = size_t(n_t) * out_rows_chip;
+        for (uint32_t c = 0u; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
+        std::array<std::array<float, 32u>, kChips> c_val{};
+        std::array<std::array<uint32_t, 32u>, kChips> c_idx{};
+        std::array<std::array<TopKLogits64, 32u>, kChips> c_top{};
+        pool_.run([&](uint32_t c) {
+            devs_[c]->exec_run_batch_bf16(run_id, x_bf16, k, sc_out_[c].data(), out_rows_chip, n_t);
+            const uint32_t lo_id = c * out_rows_chip;
+            const uint32_t hi_id = lo_id + out_rows_chip;
+            for (uint32_t t = 0u; t < n_t; ++t) {
+                uint16_t *row = sc_out_[c].data() + size_t(t) * out_rows_chip;
+                const float rp = rep_pens ? rep_pens[t] : 1.0f;
+                const auto *hp = (hist_ptrs && rp != 1.0f) ? hist_ptrs[t] : nullptr;
+                if (hp && !hp->empty()) {
+                    // Apply repetition penalty in-place to BF16 shard entries present in recent 128 tokens
+                    const size_t n_h = hp->size();
+                    const size_t h0 = (n_h > 128u) ? (n_h - 128u) : 0u;
+                    for (size_t hi = h0; hi < n_h; ++hi) {
+                        const uint32_t tid = uint32_t((*hp)[hi]);
+                        if (tid >= lo_id && tid < hi_id) {
+                            const uint32_t li = tid - lo_id;
+                            float v = bf16_to_f32_scalar(row[li]);
+                            v = (v > 0.0f) ? (v / rp) : (v * rp);
+                            uint32_t bits; std::memcpy(&bits, &v, 4u);
+                            row[li] = uint16_t((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+                        }
+                    }
+                }
+                const float temp = temps ? temps[t] : 0.0f;
+                if (temp > 0.0f && top64_out != nullptr) {
+                    c_top[c][t].extract_top64_from_bf16(row, out_rows_chip, temp, 1.0f, 0u, 0.0f);
+                } else {
+                    float bv = -1e30f;
+                    const uint32_t bi = argmax_bf16_avx512(row, out_rows_chip, bv);
+                    c_val[c][t] = bv;
+                    c_idx[c][t] = lo_id + bi;
+                }
+            }
+        });
+        for (uint32_t t = 0u; t < n_t; ++t) {
+            const float temp = temps ? temps[t] : 0.0f;
+            if (temp > 0.0f && top64_out != nullptr) {
+                std::array<TopKLogits64, kChips> shards{c_top[0][t], c_top[1][t], c_top[2][t], c_top[3][t]};
+                top64_out[t] = merge_4chip_top64(shards, out_rows_chip,
+                                                 top_ps ? top_ps[t] : 1.0f,
+                                                 top_ks ? top_ks[t] : 0u,
+                                                 min_ps ? min_ps[t] : 0.0f);
+                if (greedy_out) greedy_out[t] = (top64_out[t].count > 0u) ? top64_out[t].ids[0] : 0u;
+            } else if (greedy_out) {
+                float bv = c_val[0][t];
+                uint32_t bi = c_idx[0][t];
+                for (uint32_t c = 1u; c < kChips; ++c) {
+                    if (c_val[c][t] > bv || (c_val[c][t] == bv && c_idx[c][t] < bi)) {
+                        bv = c_val[c][t];
+                        bi = c_idx[c][t];
+                    }
+                }
+                greedy_out[t] = bi;
+            }
         }
     }
 
@@ -648,7 +721,8 @@ public:
     // `entries` MUST already be format-sorted: HOT -> COLD -> Shared!
     template <typename OffloadFn>
     void exec_moe_layer_tp4(const uint16_t *x_bf16, uint32_t T, const BhMoeExpertEntry *entries, uint32_t num_entries,
-                            float *y_f32_out, float swiglu_lim, OffloadFn &&cpu_offload_fn, uint32_t dim = kDim) {
+                            float *y_f32_out, float swiglu_lim, OffloadFn &&cpu_offload_fn,
+                            uint32_t dim = kDim, uint32_t act_flags = 0u) {
         const size_t need = size_t(T) * dim;
         for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
 
@@ -659,7 +733,7 @@ public:
                 std::thread bh_launcher([&]() {
                     try {
                         pool_.run([&](uint32_t c) {
-                            devs_[c]->exec_moe_layer_bf16(x_bf16, T, dim, entries, num_entries, sc_out_[c].data(), dim, swiglu_lim);
+                            devs_[c]->exec_moe_layer_bf16(x_bf16, T, dim, entries, num_entries, sc_out_[c].data(), dim, swiglu_lim, act_flags);
                         });
                     } catch (...) {
                         bh_err = std::current_exception();
@@ -670,7 +744,7 @@ public:
                 if (bh_err) std::rethrow_exception(bh_err);
             } else {
                 pool_.run([&](uint32_t c) {
-                    devs_[c]->exec_moe_layer_bf16(x_bf16, T, dim, entries, num_entries, sc_out_[c].data(), dim, swiglu_lim);
+                    devs_[c]->exec_moe_layer_bf16(x_bf16, T, dim, entries, num_entries, sc_out_[c].data(), dim, swiglu_lim, act_flags);
                 });
             }
             allreduce4_bf16_to_f32_avx512(sc_out_[0].data(), sc_out_[1].data(), sc_out_[2].data(), sc_out_[3].data(),

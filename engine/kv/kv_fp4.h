@@ -496,7 +496,8 @@ static inline void sparse_attn_fp4_batch_avx512(const uint16_t *q_bf16_all, uint
                                                 const uint8_t *ckv_fp4, const uint32_t *sel_rows,
                                                 const uint32_t *n_sel, uint32_t sel_stride,
                                                 const float *sinks_64, const float *const *cs_per_tok,
-                                                uint16_t *o_bf16_all) {
+                                                uint16_t *o_bf16_all,
+                                                const uint8_t *const *ckv_fp4_per_tok = nullptr) {
     if (T == 0u) return;
     constexpr uint32_t kHg = 8u;
     constexpr uint32_t kGroups = kHeads / kHg; // 8 MQA groups of 8 heads
@@ -536,8 +537,9 @@ static inline void sparse_attn_fp4_batch_avx512(const uint16_t *q_bf16_all, uint
                 }
             }
 
+            const uint8_t *const ckv_t = ckv_fp4_per_tok ? ckv_fp4_per_tok[t] : ckv_fp4;
             const uint32_t nw = n_win ? n_win[t] : 0u;
-            const uint32_t ns = (n_sel && sel_rows && ckv_fp4) ? n_sel[t] : 0u;
+            const uint32_t ns = (n_sel && sel_rows && ckv_t) ? n_sel[t] : 0u;
             const uint32_t ntot = nw + ns;
             const uint16_t *const *wptrs = win_rows_ptrs ? (win_rows_ptrs + size_t(t) * max_win_per_tok) : nullptr;
             const uint32_t *srows = (sel_rows && ns > 0u) ? (sel_rows + size_t(t) * sel_stride) : nullptr;
@@ -600,11 +602,11 @@ static inline void sparse_attn_fp4_batch_avx512(const uint16_t *q_bf16_all, uint
                 if (need_unpack) {
                     for (uint32_t i = 0u; i < ns; ++i) {
                         if (i + 2u < ns) {
-                            _mm_prefetch(reinterpret_cast<const char *>(ckv_fp4 + size_t(srows[i + 2u]) * kKvFp4RowBytes),
+                            _mm_prefetch(reinterpret_cast<const char *>(ckv_t + size_t(srows[i + 2u]) * kKvFp4RowBytes),
                                          _MM_HINT_T0);
                         }
                         uint16_t *dst_row = ckv_l2_buf + size_t(i) * kHeadDim;
-                        dequantize_ckv_fp4_row512_bf16(ckv_fp4 + size_t(srows[i]) * kKvFp4RowBytes, dst_row);
+                        dequantize_ckv_fp4_row512_bf16(ckv_t + size_t(srows[i]) * kKvFp4RowBytes, dst_row);
                         score_one_row(dst_row, nw + i);
                     }
                     cached_tok = t;
@@ -708,7 +710,7 @@ static inline void sparse_attn_fp4_batch_avx512(const uint16_t *q_bf16_all, uint
                             kr = wptrs[pos];
                         } else {
                             uint16_t *dst_row = ckv_l2_buf + size_t(j) * kHeadDim;
-                            dequantize_ckv_fp4_row512_bf16(ckv_fp4 + size_t(srows[pos - nw]) * kKvFp4RowBytes, dst_row);
+                            dequantize_ckv_fp4_row512_bf16(ckv_t + size_t(srows[pos - nw]) * kKvFp4RowBytes, dst_row);
                             kr = dst_row;
                         }
                         tile_ptrs[j] = kr;

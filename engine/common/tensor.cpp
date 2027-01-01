@@ -119,6 +119,11 @@ size_t tensor_row_bytes(const GgufTensor &tensor) {
     };
     static constexpr Block blocks[] = {
         {1, 1, 2},      // F16
+        {2, 32, 18},    // Q4_0
+        {3, 32, 20},    // Q4_1
+        {6, 32, 22},    // Q5_0
+        {7, 32, 24},    // Q5_1
+        {9, 32, 36},    // Q8_1
         {10, 256, 84},  // Q2_K
         {11, 256, 110}, // Q3_K
         {12, 256, 144}, // Q4_K
@@ -139,6 +144,9 @@ size_t tensor_row_bytes(const GgufTensor &tensor) {
         {28, 1, 8},     // F64
         {29, 256, 56},  // IQ1_M
         {30, 1, 2},     // BF16
+        {34, 256, 54},  // TQ1_0
+        {35, 256, 66},  // TQ2_0
+        {41, 128, 18},  // Q1_0 (128 elems: 2 B fp16 scale + 16 B 1-bit quants)
         {42, 64, 18},   // Q2_0 (64 elems: 2 B fp16 scale + 16 B 2-bit quants)
     };
     for (const Block &block : blocks) {

@@ -212,6 +212,8 @@
 #define BH_MOE_FLAG_ACCUM_INIT     0u
 #define BH_MOE_FLAG_ACCUM_ADD      1u
 #define BH_MOE_FLAG_OUT_BF16       2u // Gather & PCIe DMA contiguous BF16 (2 B/elem) instead of FP32
+#define BH_MOE_FLAG_ACT_SITU       4u // Inkling-2-Mini SITU: 4*tanh(g/4)*sig(g) * 25*tanh(u/25)
+#define BH_MOE_FLAG_ACT_RELU2      8u // NemoChonk Squared-ReLU: single-matrix up -> relu(16*tanh(x/16))^2
 #define BH_MOE_ENTRY_FLAG_NO_CLAMP 1u
 #define BH_RING_MAX_ENTRIES        32u
 #define BH_RING_FLAG_PACKED8       1u // Ring input at BH_INPUT_ADDR is host-prepacked 8-row SrcB

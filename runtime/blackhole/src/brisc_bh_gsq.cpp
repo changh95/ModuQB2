@@ -3722,10 +3722,12 @@ static void gather_tile_output(uint32_t tile_idx, uint32_t src_addr, uint32_t st
     }
 }
 
-// Silicon-verified Blackhole hardware SFPU SwiGLU core (call sfpu_swiglu_restore_mvmul_state() once after batch!).
+// Silicon-verified Blackhole hardware SFPU MoE activation core (call sfpu_swiglu_restore_mvmul_state() once after batch!).
+// act_mode: 0 = SwiGLU (optional clamp), 1 = SITU (Inkling-2-Mini), 2 = Squared-ReLU clamp16 (NemoChonk, single-matrix up!).
 [[gnu::noinline]] static void sfpu_swiglu_vec_bf16_core(uint32_t gate_l1, uint32_t up_l1, uint32_t out_bf16_l1,
-                                                        uint32_t count, uint32_t swiglu_lim_bits) {
-    if (swiglu_lim_bits != 0u && swiglu_lim_bits != g_sfpu_swiglu_lim_bits) {
+                                                        uint32_t count, uint32_t swiglu_lim_bits,
+                                                        uint32_t act_mode = 0u) {
+    if (act_mode == 0u && swiglu_lim_bits != 0u && swiglu_lim_bits != g_sfpu_swiglu_lim_bits) {
         const uint32_t pos_b = swiglu_lim_bits & 0x7FFFFFFFu;
         const uint32_t neg_b = pos_b | 0x80000000u;
         wait_tensix(WAIT_SFPU);
@@ -3747,7 +3749,7 @@ static void gather_tile_output(uint32_t tile_idx, uint32_t src_addr, uint32_t st
         unpack0_config(uint32_t(DataFormat::FP32), 64u, 1u, 0u, false, true);
         unpack0_destination(64u);
 
-        // Unpack gate FP32 -> Dst rows [0, chunk_rows)
+        // Unpack gate (or single up for RELU2) FP32 -> Dst rows [0, chunk_rows)
         TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
         TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
         set_base_cfg(L1Base::Unpack0, gate_l1 + off * 4u);
@@ -3757,20 +3759,30 @@ static void gather_tile_output(uint32_t tile_idx, uint32_t src_addr, uint32_t st
         TTI(unpacr({}));
         TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
 
-        // Unpack up FP32 -> Dst rows [64, 64 + chunk_rows)
-        wait_tensix(WAIT_UNPACK0);
-        TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
-        TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
-        set_base_cfg(L1Base::Unpack0, up_l1 + off * 4u);
-        tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, chunk_elems - 1u));
-        TTI_SETADC(1u, 0u, 2u, 0u);
-        tensix_instruction(TT_OP_SETADC(1u, 1u, 1u, 64u * 4u));
-        TTI(unpacr({}));
-        TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
+        // Unpack up FP32 -> Dst rows [64, 64 + chunk_rows) (not needed for single-matrix RELU2)
+        if (act_mode != 2u) {
+            wait_tensix(WAIT_UNPACK0);
+            TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
+            TTI_SETADCZW(1u, 0u, 0u, 0u, 0u, 15u);
+            set_base_cfg(L1Base::Unpack0, up_l1 + off * 4u);
+            tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, chunk_elems - 1u));
+            TTI_SETADC(1u, 0u, 2u, 0u);
+            tensix_instruction(TT_OP_SETADC(1u, 1u, 1u, 64u * 4u));
+            TTI(unpacr({}));
+            TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
+        }
 
-        // Execute SFPU silu(gate) * up into Dst rows [0, chunk_rows), 4 rows (64 floats) per body
+        // Execute hardware SFPU activation into Dst rows [0, chunk_rows), 4 rows (64 floats) per body
         TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
-        if (swiglu_lim_bits != 0u) {
+        if (act_mode == 1u) {
+            for (uint32_t row = 0u; row < chunk_rows; row += 4u) {
+                sfpu_situ_body();
+            }
+        } else if (act_mode == 2u) {
+            for (uint32_t row = 0u; row < chunk_rows; row += 4u) {
+                sfpu_relu2_clamp16_body();
+            }
+        } else if (swiglu_lim_bits != 0u) {
             for (uint32_t row = 0u; row < chunk_rows; row += 4u) {
                 sfpu_swiglu_clamped_body();
             }
@@ -4683,6 +4695,8 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
     const uint32_t flags = hdr->flags;
     const uint32_t swiglu_lim_bits = hdr->swiglu_lim_bits;
     const bool out_bf16 = (flags & BH_MOE_FLAG_OUT_BF16) != 0u;
+    const uint32_t act_mode = (flags & BH_MOE_FLAG_ACT_SITU) ? 1u : ((flags & BH_MOE_FLAG_ACT_RELU2) ? 2u : 0u);
+    const uint32_t gu_mult = (act_mode == 2u) ? 1u : 2u;
     if (!num_tokens || !num_experts) {
         return;
     }
@@ -4742,7 +4756,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
             if (rg->format_flags & BH_RUN_FLAG_KSPLIT_5T3S) {
                 if (ks_owner) return true;
             } else {
-                const uint32_t gt = (2u * run_tbl[entries[e].run_dn].k) >> 4;
+                const uint32_t gt = (gu_mult * run_tbl[entries[e].run_dn].k) >> 4;
                 if (t_idx < gt) return true;
             }
         }
@@ -4758,7 +4772,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
         uint32_t wave_h_bytes = 0u;
         while (e1 < num_experts) {
             const uint32_t n_ff_e = run_tbl[entries[e1].run_dn].k;
-            const uint32_t eg = entries[e1].n_tok * (2u * n_ff_e * 4u);
+            const uint32_t eg = entries[e1].n_tok * (gu_mult * n_ff_e * 4u);
             const uint32_t eh = entries[e1].n_tok * (n_ff_e * 2u);
             if (e1 > e0 && (wave_gu_bytes + eg > BH_MOE_GU_BYTES || wave_h_bytes + eh > BH_MOE_H_BYTES)) {
                 break;
@@ -4776,7 +4790,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
         constexpr uint32_t kMoePrepackAddr = 0x0EC000u; // [0x0EC000..0x158000) = 432 KiB, disjoint from final gather!
         constexpr uint32_t kMoePrepackBytes = BH_MOE_H_ADDR - kMoePrepackAddr;
         const uint32_t final_gather_bytes = num_tokens * out_rows * (out_bf16 ? 2u : 4u);
-        bool dist_swi_moe = (e0 == 0u && e1 == num_experts && n_tiles == 120u &&
+        bool dist_swi_moe = (act_mode == 0u && e0 == 0u && e1 == num_experts && n_tiles == 120u &&
                              final_gather_bytes <= (kMoePrepackAddr - BH_GATHER_ADDR));
         uint32_t wave_te = 0u;
         uint32_t wave_lim_bits = 0u;
@@ -4866,7 +4880,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
                 const BhGsqRun *r_gu = &run_tbl[ent->run_gu];
                 const uint32_t n_tok = ent->n_tok;
                 const uint32_t n_ff_local = run_tbl[ent->run_dn].k;
-                const uint32_t gu_stride_bytes = 2u * n_ff_local * 4u;
+                const uint32_t gu_stride_bytes = gu_mult * n_ff_local * 4u;
                 if (r_gu->format_flags & BH_RUN_FLAG_KSPLIT_5T3S) {
                     const bool ks_p8 = (n_tok >= 2u) && use_xpack;
                     const bool owner = exec_ksplit_5t3s(r_gu, ent->dram_delta_gu, 0u, n_tok,
@@ -4912,7 +4926,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
             }
             FENCE_L1();
 
-            // Wave Phase 2: Hoisted batched Hardware SFPU SwiGLU across ALL token-experts in [e0, e1)!
+            // Wave Phase 2: Hoisted batched Hardware SFPU activation across ALL token-experts in [e0, e1)!
             wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
             gu_off = 0u;
             uint32_t h_off = 0u;
@@ -4920,14 +4934,14 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
                 const BhMoeExpertEntry *ent = &entries[e];
                 const uint32_t n_tok = ent->n_tok;
                 const uint32_t n_ff_local = run_tbl[ent->run_dn].k;
-                const uint32_t gu_stride_bytes = 2u * n_ff_local * 4u;
+                const uint32_t gu_stride_bytes = gu_mult * n_ff_local * 4u;
                 const uint32_t h_stride_bytes = n_ff_local * 2u;
                 const uint32_t ent_lim_bits = (ent->flags & BH_MOE_ENTRY_FLAG_NO_CLAMP) ? 0u : swiglu_lim_bits;
                 for (uint32_t b = 0u; b < n_tok; ++b) {
                     const uint32_t g_addr = BH_MOE_GU_ADDR + gu_off + b * gu_stride_bytes;
                     const uint32_t u_addr = g_addr + n_ff_local * 4u;
                     const uint32_t h_addr = BH_MOE_H_ADDR + h_off + b * h_stride_bytes;
-                    sfpu_swiglu_vec_bf16_core(g_addr, u_addr, h_addr, n_ff_local, ent_lim_bits);
+                    sfpu_swiglu_vec_bf16_core(g_addr, u_addr, h_addr, n_ff_local, ent_lim_bits, act_mode);
                 }
                 gu_off += n_tok * gu_stride_bytes;
                 h_off += n_tok * h_stride_bytes;
@@ -5021,6 +5035,8 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
     const uint32_t out_rows = hdr->out_rows;
     const uint32_t flags = hdr->flags;
     const bool out_bf16 = (flags & BH_MOE_FLAG_OUT_BF16) != 0u;
+    const uint32_t act_mode = (flags & BH_MOE_FLAG_ACT_SITU) ? 1u : ((flags & BH_MOE_FLAG_ACT_RELU2) ? 2u : 0u);
+    const uint32_t gu_mult = (act_mode == 2u) ? 1u : 2u;
     const uint32_t in_stride = k_in * 2u;
     uint32_t sync_cur = hdr->reserved1;
 
@@ -5067,7 +5083,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
             if (rg->format_flags & BH_RUN_FLAG_KSPLIT_5T3S) {
                 if (ks_owner) return true;
             } else {
-                const uint32_t gt = (2u * run_tbl[entries[e].run_dn].k) >> 4;
+                const uint32_t gt = (gu_mult * run_tbl[entries[e].run_dn].k) >> 4;
                 if (tile_idx < gt) return true;
             }
         }
@@ -5081,7 +5097,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
         uint32_t wave_h_bytes = 0u;
         while (e1 < num_experts) {
             const uint32_t n_ff_e = run_tbl[entries[e1].run_dn].k;
-            const uint32_t eg = entries[e1].n_tok * (2u * n_ff_e * 4u);
+            const uint32_t eg = entries[e1].n_tok * (gu_mult * n_ff_e * 4u);
             const uint32_t eh = entries[e1].n_tok * (n_ff_e * 2u);
             if (e1 > e0 && (wave_gu_bytes + eg > BH_MOE_GU_BYTES || wave_h_bytes + eh > BH_MOE_H_BYTES)) {
                 break;
@@ -5100,7 +5116,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
         constexpr uint32_t kMoePrepackAddr = 0x0EC000u;
         constexpr uint32_t kMoePrepackBytes = BH_MOE_H_ADDR - kMoePrepackAddr;
         const uint32_t final_gather_bytes = num_tokens * out_rows * (out_bf16 ? 2u : 4u);
-        bool dist_swi_moe = (e0 == 0u && e1 == num_experts && n_tiles == 120u &&
+        bool dist_swi_moe = (act_mode == 0u && e0 == 0u && e1 == num_experts && n_tiles == 120u &&
                              final_gather_bytes <= (kMoePrepackAddr - BH_GATHER_ADDR));
         uint32_t wave_te = 0u;
         uint32_t wave_lim_bits = 0u;
@@ -5202,7 +5218,7 @@ static inline void moe_accum_down_strip(uint32_t acc_base_addr, uint32_t acc_str
                 const BhGsqRun *r_gu = &run_tbl[ent->run_gu];
                 const uint32_t n_tok = ent->n_tok;
                 const uint32_t n_ff_local = run_tbl[ent->run_dn].k;
-                const uint32_t gu_stride_bytes = 2u * n_ff_local * 4u;
+                const uint32_t gu_stride_bytes = gu_mult * n_ff_local * 4u;
                 if (r_gu->format_flags & BH_RUN_FLAG_KSPLIT_5T3S) {
                     const bool ks_p8 = (n_tok >= 2u) && use_xpack;
                     const bool owner = exec_ksplit_5t3s(r_gu, ent->dram_delta_gu, tile_idx, n_tok,

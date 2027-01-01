@@ -171,3 +171,38 @@ def sfpu_tb1920_ternary_scale():
     sfpstore(sfpround(w0, fmt="bf16", rounding="nearest"), 0)
     w1 = sfpmul(sfpload(2), sfpload(66))
     sfpstore(sfpround(w1, fmt="bf16", rounding="nearest"), 2, addrmod=1)
+
+# Inkling-2-Mini SITU activation on 64 FP32 elements (4 Dst rows): gate at 0..3, up at 64..67.
+#   situ(g, u) = (4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25))
+# Uses exact identity tanh(z) = 2 * sigmoid(2*z) - 1 (0.5f = 0x3F000000, 0.08f = 0x3DA3D70A).
+@sfpu(constants={13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_situ_body():
+    s = sigmoid(sfpmul(sfpload(64), sfploadi(0x3DA3D70A)))
+    tu = sfpmul(sfpmad(s, sfploadi(0x40000000), sfploadi(0xBF800000)), sfploadi(0x41C80000))
+    sfpstore(tu, 64)
+    s = sigmoid(sfpmul(sfpload(0), sfploadi(0x3F000000)))
+    tg = sfpmul(sfpmad(s, sfploadi(0x40000000), sfploadi(0xBF800000)), sfploadi(0x40800000))
+    sfpstore(sfpmul(tg, sfpload(64)), 64)
+    s = sigmoid(sfpload(0))
+    sfpstore(sfpmul(s, sfpload(64)), 0)
+    s = sigmoid(sfpmul(sfpload(66), sfploadi(0x3DA3D70A)))
+    tu = sfpmul(sfpmad(s, sfploadi(0x40000000), sfploadi(0xBF800000)), sfploadi(0x41C80000))
+    sfpstore(tu, 66)
+    s = sigmoid(sfpmul(sfpload(2), sfploadi(0x3F000000)))
+    tg = sfpmul(sfpmad(s, sfploadi(0x40000000), sfploadi(0xBF800000)), sfploadi(0x40800000))
+    sfpstore(sfpmul(tg, sfpload(66)), 66)
+    s = sigmoid(sfpload(2))
+    sfpstore(sfpmul(s, sfpload(66)), 2, addrmod=1)
+
+# NemoChonk clamped Squared-ReLU on 64 FP32 elements (4 Dst rows): up at 0..3 only.
+#   r = relu(16 * tanh(x / 16)) = 16 * (2 * sigmoid(0.125 * max(x, 0)) - 1), out = r * r.
+@sfpu(constants={13: 0x3FB8AA3B, 14: 0x3F317218})
+def sfpu_relu2_clamp16_body():
+    u = sfpmax(sfpload(0), ZERO)
+    s = sigmoid(sfpmul(u, sfploadi(0x3E000000)))
+    r = sfpmax(sfpmul(sfploadi(0x41800000), sfpmad(s, sfploadi(0x40000000), sfploadi(0xBF800000))), ZERO)
+    sfpstore(sfpmul(r, r), 0)
+    u = sfpmax(sfpload(2), ZERO)
+    s = sigmoid(sfpmul(u, sfploadi(0x3E000000)))
+    r = sfpmax(sfpmul(sfploadi(0x41800000), sfpmad(s, sfploadi(0x40000000), sfploadi(0xBF800000))), ZERO)
+    sfpstore(sfpmul(r, r), 2, addrmod=1)

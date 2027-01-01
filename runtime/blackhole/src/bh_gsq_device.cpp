@@ -704,19 +704,21 @@ void build_ksplit_5t3s_tile(size_t t, uint32_t fmt, const uint8_t *all_strips, u
 
 ExpertPoolLayout BlackholeDevice::init_expert_pool(uint32_t run_gu, uint32_t run_dn, uint32_t n_ff, uint32_t n_embd,
                                                    uint32_t fmt, uint64_t pool_base_per_ch,
-                                                   uint64_t pool_limit_per_ch) {
+                                                   uint64_t pool_limit_per_ch, bool single_up, uint32_t dn_fmt_in) {
     if (run_gu >= BH_MAX_EXT_RUNS || run_dn >= BH_MAX_EXT_RUNS) {
         throw std::runtime_error("expert pool run_idx exceeds BH_MAX_EXT_RUNS");
     }
+    const uint32_t eff_dn_fmt = (dn_fmt_in != 0u) ? dn_fmt_in : fmt;
     const size_t n_tiles = coords_.size();
     const uint32_t phases = (fmt == BH_FMT_BFP4 || fmt == BH_FMT_BFP2 || fmt == BH_FMT_TQ1_75) ? 1u : 2u;
-    const uint32_t gu_total_strips = (2u * n_ff) / 16u;
+    const uint32_t dn_phases = (eff_dn_fmt == BH_FMT_BFP4 || eff_dn_fmt == BH_FMT_BFP2 || eff_dn_fmt == BH_FMT_TQ1_75) ? 1u : 2u;
+    const uint32_t gu_total_strips = ((single_up ? 1u : 2u) * n_ff) / 16u;
     const uint32_t dn_total_strips = n_embd / 16u;
     const uint32_t sstride_gu = bh_strip_dram_stride(fmt, n_embd);
-    const uint32_t sstride_dn = bh_strip_dram_stride(fmt, n_ff);
+    const uint32_t sstride_dn = bh_strip_dram_stride(eff_dn_fmt, n_ff);
     impl_->run_k[run_gu] = n_embd;
     impl_->run_k[run_dn] = n_ff;
-    const bool use_ksplit_gu = ksplit_5t3s_enabled(n_tiles, 2u * n_ff, n_embd, fmt);
+    const bool use_ksplit_gu = !single_up && ksplit_5t3s_enabled(n_tiles, 2u * n_ff, n_embd, fmt);
     impl_->run_ksplit[run_gu] = use_ksplit_gu ? 1u : 0u;
     impl_->run_ksplit[run_dn] = 0u;
     impl_->run_ksplit_sig[run_gu] = use_ksplit_gu ? 1ull : 0ull;
@@ -728,6 +730,7 @@ ExpertPoolLayout BlackholeDevice::init_expert_pool(uint32_t run_gu, uint32_t run
     lay.n_ff = n_ff;
     lay.n_embd = n_embd;
     lay.fmt = fmt;
+    lay.dn_fmt = eff_dn_fmt;
     lay.ksplit_gu = use_ksplit_gu;
     lay.pool_base = (pool_base_per_ch + 4095ull) & ~4095ull;
     lay.gu_tile_off.resize(n_tiles);
@@ -798,7 +801,7 @@ ExpertPoolLayout BlackholeDevice::init_expert_pool(uint32_t run_gu, uint32_t run
     {
         const uint32_t base_s = dn_total_strips / uint32_t(n_tiles);
         const uint32_t rem_s = dn_total_strips % uint32_t(n_tiles);
-        const uint32_t dn_steal_flag = dn_steal_enabled(n_tiles, n_embd, fmt) ? BH_RUN_FLAG_DN_STEAL : 0u;
+        const uint32_t dn_steal_flag = dn_steal_enabled(n_tiles, n_embd, eff_dn_fmt) ? BH_RUN_FLAG_DN_STEAL : 0u;
         uint32_t cursor = 0u;
         for (size_t t = 0; t < n_tiles; ++t) {
             const uint32_t ts = base_s + (t < rem_s ? 1u : 0u);
@@ -814,7 +817,7 @@ ExpertPoolLayout BlackholeDevice::init_expert_pool(uint32_t run_gu, uint32_t run
             run.dram_coord = dram_coords_[t];
             run.k = n_ff;
             run.strips = ts;
-            run.format_flags = fmt | (phases << 8) | dn_steal_flag;
+            run.format_flags = eff_dn_fmt | (dn_phases << 8) | dn_steal_flag;
             run.input_offset = 0u;
             run.output_offset = cursor * 16u;
             write_tile_l1(t, BH_EXT_RUN_TABLE_ADDR + run_dn * sizeof(BhGsqRun), &run, sizeof(run));
@@ -840,10 +843,11 @@ void BlackholeDevice::write_expert_slot(const ExpertPoolLayout &pool, uint32_t s
     }
     const size_t n_tiles = coords_.size();
     const uint64_t slot_base = pool.pool_base + uint64_t(slot) * pool.slot_stride;
+    const uint32_t eff_dn_fmt = (pool.dn_fmt != 0u) ? pool.dn_fmt : pool.fmt;
     const uint32_t sbytes_gu = bh_strip_bytes(pool.fmt, pool.n_embd);
     const uint32_t sstride_gu = bh_strip_dram_stride(pool.fmt, pool.n_embd);
-    const uint32_t sbytes_dn = bh_strip_bytes(pool.fmt, pool.n_ff);
-    const uint32_t sstride_dn = bh_strip_dram_stride(pool.fmt, pool.n_ff);
+    const uint32_t sbytes_dn = bh_strip_bytes(eff_dn_fmt, pool.n_ff);
+    const uint32_t sstride_dn = bh_strip_dram_stride(eff_dn_fmt, pool.n_ff);
     std::vector<uint8_t> ks_buf;
     if (pool.ksplit_gu) {
         ks_buf.resize(bh_strip_dram_stride(pool.fmt, 3072u));
@@ -2106,7 +2110,7 @@ void run_moe_layer_dispatch(BlackholeDevice &dev, uint8_t *dma_buf, uint64_t dma
                             const uint16_t *x_bf16, uint32_t num_tokens, uint32_t k_in,
                             const BhMoeExpertEntry *entries, uint32_t num_experts,
                             void *y_out, uint32_t out_rows,
-                            bool accum_add, float swiglu_limit, bool out_bf16) {
+                            bool accum_add, float swiglu_limit, bool out_bf16, uint32_t act_flags = 0u) {
     if (num_tokens == 0u || out_rows == 0u) {
         return;
     }
@@ -2153,11 +2157,14 @@ void run_moe_layer_dispatch(BlackholeDevice &dev, uint8_t *dma_buf, uint64_t dma
         base_entries = sorted_entries.data();
     }
 
+    const uint32_t gu_mult = (act_flags & BH_MOE_FLAG_ACT_RELU2) ? 1u : 2u;
     const uint32_t dn_max_tile_strips = ((out_rows / 16u) + uint32_t(n_tiles) - 1u) / uint32_t(n_tiles);
-    const uint32_t gu_max_tile_strips = ((2u * max_n_ff / 16u) + uint32_t(n_tiles) - 1u) / uint32_t(n_tiles);
-    const uint32_t cap_in = BH_INPUT_BYTES / (k_in * 2u);
+    const uint32_t gu_max_tile_strips = ((gu_mult * max_n_ff / 16u) + uint32_t(n_tiles) - 1u) / uint32_t(n_tiles);
+    const uint32_t cap_in_raw = BH_INPUT_BYTES / (k_in * 2u);
+    // Avoid the cur_t=9 cliff where num_tokens > 8 disables 8-row SrcB xpack on K=5120!
+    const uint32_t cap_in = (num_tokens > 8u && cap_in_raw > 8u && k_in * 16u <= BH_MOE_XPACK_BYTES) ? 8u : cap_in_raw;
     const uint32_t cap_out = BH_MOE_GATHER_MAX_BYTES / (out_rows * out_elem_bytes);
-    const uint32_t cap_gu = BH_MOE_GU_BYTES / (2u * max_n_ff * 4u);
+    const uint32_t cap_gu = BH_MOE_GU_BYTES / (gu_mult * max_n_ff * 4u);
     const uint32_t cap_h = BH_MOE_H_BYTES / (max_n_ff * 2u);
     const uint32_t cap_acc = (dn_max_tile_strips > 0u) ? (BH_MOE_ACC_BYTES / (dn_max_tile_strips * 64u)) : BH_MOE_MAX_TOKENS;
     const uint32_t cap_loc = (std::max(dn_max_tile_strips, gu_max_tile_strips) > 0u)
@@ -2228,7 +2235,8 @@ void run_moe_layer_dispatch(BlackholeDevice &dev, uint8_t *dma_buf, uint64_t dma
             hdr.k_in = k_in;
             hdr.out_rows = out_rows;
             hdr.flags = ((e0 == 0u) ? BH_MOE_FLAG_ACCUM_INIT : BH_MOE_FLAG_ACCUM_ADD) |
-                        ((out_bf16 && is_last_chunk) ? BH_MOE_FLAG_OUT_BF16 : 0u);
+                        ((out_bf16 && is_last_chunk) ? BH_MOE_FLAG_OUT_BF16 : 0u) |
+                        (act_flags & (BH_MOE_FLAG_ACT_SITU | BH_MOE_FLAG_ACT_RELU2));
             if (swiglu_limit > 0.0f) {
                 uint32_t lim_bits = 0u;
                 std::memcpy(&lim_bits, &swiglu_limit, sizeof(lim_bits));
@@ -2311,25 +2319,25 @@ void run_moe_layer_dispatch(BlackholeDevice &dev, uint8_t *dma_buf, uint64_t dma
 void BlackholeDevice::exec_moe_layer(const uint16_t *x_bf16, uint32_t num_tokens, uint32_t k_in,
                                      const BhMoeExpertEntry *entries, uint32_t num_experts,
                                      float *y_out_f32, uint32_t out_rows,
-                                     bool accum_add, float swiglu_limit) {
+                                     bool accum_add, float swiglu_limit, uint32_t act_flags) {
     run_moe_layer_dispatch(
         *this, impl_->dma_buf, impl_->dma_noc_addr, impl_->fast_seq, impl_->run_k, impl_->run_ksplit,
         coords_.size(), id_,
         [this](size_t t, uint32_t a) { return impl_->read_l1_u32(t, a); },
         [this](size_t t, uint32_t a, uint32_t v) { impl_->write_l1_u32(t, a, v); },
-        x_bf16, num_tokens, k_in, entries, num_experts, y_out_f32, out_rows, accum_add, swiglu_limit, false);
+        x_bf16, num_tokens, k_in, entries, num_experts, y_out_f32, out_rows, accum_add, swiglu_limit, false, act_flags);
 }
 
 void BlackholeDevice::exec_moe_layer_bf16(const uint16_t *x_bf16, uint32_t num_tokens, uint32_t k_in,
                                           const BhMoeExpertEntry *entries, uint32_t num_experts,
                                           uint16_t *y_out_bf16, uint32_t out_rows,
-                                          float swiglu_limit) {
+                                          float swiglu_limit, uint32_t act_flags) {
     run_moe_layer_dispatch(
         *this, impl_->dma_buf, impl_->dma_noc_addr, impl_->fast_seq, impl_->run_k, impl_->run_ksplit,
         coords_.size(), id_,
         [this](size_t t, uint32_t a) { return impl_->read_l1_u32(t, a); },
         [this](size_t t, uint32_t a, uint32_t v) { impl_->write_l1_u32(t, a, v); },
-        x_bf16, num_tokens, k_in, entries, num_experts, y_out_bf16, out_rows, false, swiglu_limit, true);
+        x_bf16, num_tokens, k_in, entries, num_experts, y_out_bf16, out_rows, false, swiglu_limit, true, act_flags);
 }
 
 void BlackholeDevice::exec_prefill_moe_layer_bf16(uint64_t dram_scratch_base, uint64_t dram_scratch_bytes,

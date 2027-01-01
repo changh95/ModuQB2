@@ -10,6 +10,7 @@
 #include "gguf.h"
 #include "kv_arena.h"
 #include "kv_fp4.h"
+#include "tasq_live_indexer.h"
 #include "model_spec.h"
 #include "prefix_store.h"
 #include "quant_api.h"
@@ -62,6 +63,9 @@ struct EngineOptions {
     bool cpu_quant_f32 = false;
     bool kv_fp4 = true;             // M2: kKvFp4 (288 B/row) + kKvFp4p (80 B/row) compressed KV (0.98 GB @ 1M ctx)
     uint32_t bh_idx_thresh = 4096u; // M10c: 4x Blackhole BFP8_K indexer threshold (0 = always Zen 5 CPU)
+    bool tasq_idx = false;          // Live TaSQ-128 two-stage Zen 5 AVX-512 indexer (18 B/row, overrides BH idx)
+    uint32_t tasq_rerank = 2048u;   // TaSQ-128 Stage-2 exact kKvFp4p rerank candidates M (default 2048; 0 = S1 only)
+    uint32_t tasq_thresh = 4096u;   // TaSQ-128 engagement threshold in compressed rows (default 4096)
     bool yoco_kv_only = true;       // M2: bit-exact L0..L20 kv_only=1 prefill skip before N - 2414
     bool thermal_pace = true;       // M2: dynamic sysfs tt_aiclk & temp pacer between prefill chunks
     double soft_temp_c = 74.0;
@@ -97,6 +101,10 @@ struct StageProfile {
     uint64_t hot_hits = 0;
     uint64_t cold_hits = 0;
     uint64_t cpu_hits = 0;
+    double tasq_sync_ms = 0.0;
+    double tasq_query_ms = 0.0;
+    uint64_t tasq_hits = 0;
+    uint64_t tasq_calibs = 0;
 
     void reset() { *this = StageProfile{}; }
     void print(const char *tag) const {
@@ -117,6 +125,12 @@ struct StageProfile {
                      tot_exp ? 100.0 * double(hot_hits) / double(tot_exp) : 0.0,
                      tot_exp ? 100.0 * double(cold_hits) / double(tot_exp) : 0.0,
                      tot_exp ? 100.0 * double(cpu_hits) / double(tot_exp) : 0.0);
+        if (tasq_hits > 0 || tasq_calibs > 0) {
+            std::fprintf(stderr,
+                         "  tasq128: hits=%llu calibs=%llu | sync=%.2f query=%.2f ms/rnd (sync_tot=%.1f ms)\n",
+                         (unsigned long long)tasq_hits, (unsigned long long)tasq_calibs,
+                         tasq_sync_ms * inv, tasq_query_ms * inv, tasq_sync_ms);
+        }
     }
 };
 
@@ -139,6 +153,10 @@ public:
     void open(const uint8_t *fw_bytes, size_t fw_size, const EngineOptions &opt) {
         opt_ = opt;
         opt_.prefill_chunk = std::clamp<uint32_t>(opt_.prefill_chunk, 16u, 4096u);
+        if (opt_.tasq_idx && !opt_.kv_fp4) {
+            std::fprintf(stderr, "[moduqb2] WARNING: --tasq-idx requires --kv-fmt fp4; disabling TaSQ indexer\n");
+            opt_.tasq_idx = false;
+        }
         model_spec_ = moduqb2::make_ds41_spec();
         model_spec_.n_layers = opt_.n_layers;
         model_spec_.max_context = opt_.max_ctx;
@@ -170,6 +188,10 @@ public:
         quant_plan_.dense_fmt = (opt_.dense_fmt == BH_FMT_BFP8) ? moduqb2::QuantFormat::Bfp8 : moduqb2::QuantFormat::Bfp4;
         switch (opt_.expert_mode) {
             case ExpertMode::Hybrid:
+                quant_plan_.hot_fmt = moduqb2::QuantFormat::Bfp2;
+                quant_plan_.cold_fmt = moduqb2::QuantFormat::BhTq1_75;
+                break;
+            case ExpertMode::RcoAsym:
                 quant_plan_.hot_fmt = moduqb2::QuantFormat::Bfp2;
                 quant_plan_.cold_fmt = moduqb2::QuantFormat::BhTq1_75;
                 break;
@@ -209,7 +231,7 @@ public:
         load_cpu_weights();
         load_or_pack_bh_weights();
         warm_embd_ram();
-        if (opt_.warm_engram && engram_gguf_) warm_engram_ram();
+        if (opt_.warm_engram && engram_gguf_) start_async_engram_warm();
         alloc_kv_state();
         model_fp_ = compute_model_layout_fingerprint(pack_tag_, opt_.n_layers, kHeadDim, kIdxDim, kWindow,
                                                      opt_.kv_fp4 ? 2u : 0u);
@@ -226,15 +248,23 @@ public:
 
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         std::fprintf(stderr,
-                     "[moduqb2] READY in %.1f s | pack=%s | mode=%s | dense=%s | router=%s | kv=%s(bh_idx>=%u,yoco=%s) | max_ctx=%u | dspark=%s(blk=%u,conf=%.2f)\n",
+                     "[moduqb2] READY in %.1f s | pack=%s | mode=%s | dense=%s | router=%s | kv=%s(idx=%s,yoco=%s) | max_ctx=%u | dspark=%s(blk=%u,conf=%.2f)\n",
                      load_s, pack_tag_.c_str(), expert_mode_name(opt_.expert_mode),
                      opt_.tier1b_dense ? "tier1b(BFP8+BFP4draft)" : bh_gsq::fmt_name(opt_.dense_fmt),
                      opt_.bh_router ? "BH-BFP8" : "CPU-VNNI",
-                     opt_.kv_fp4 ? "fp4" : "bf16", opt_.bh_idx_thresh, opt_.yoco_kv_only ? "on" : "off",
+                     opt_.kv_fp4 ? "fp4" : "bf16",
+                     opt_.tasq_idx
+                         ? ("tasq128(M=" + std::to_string(opt_.tasq_rerank) + ",>=" + std::to_string(opt_.tasq_thresh) + ")").c_str()
+                         : (opt_.bh_idx_thresh > 0u ? ("bh>=" + std::to_string(opt_.bh_idx_thresh)).c_str() : "cpu"),
+                     opt_.yoco_kv_only ? "on" : "off",
                      opt_.max_ctx, dspark_enabled_ ? "on" : "off", dspark_block_, opt_.dspark_conf);
     }
 
     void close() {
+        stop_engram_warm_.store(true, std::memory_order_release);
+        if (engram_warm_thread_.joinable()) {
+            engram_warm_thread_.join();
+        }
         if (!opt_.dump_heat_file.empty() && !exp_hits_.empty()) {
             save_heat_profile(opt_.dump_heat_file);
             opt_.dump_heat_file.clear();
@@ -297,6 +327,7 @@ public:
             ckv_len_[l] = 0;
             ik_len_[l] = 0;
             std::fill(cmp_state_[l].begin(), cmp_state_[l].end(), 0.0f);
+            if (l < tasq_idx_.size() && tasq_idx_[l]) tasq_idx_[l]->reset();
         }
     }
 
@@ -738,6 +769,9 @@ public:
                                 rope_tail_inplace(key, kIdxDim, cs_g, false);
                                 if (opt_.kv_fp4) {
                                     quantize_ik_fp4p_row128(key, ik_fp4p_[l].data() + size_t(row) * kKvFp4pRowBytes);
+                                    if (l < tasq_idx_.size() && tasq_idx_[l] && row < tasq_idx_[l]->num_encoded()) {
+                                        tasq_idx_[l]->truncate(row);
+                                    }
                                 } else {
                                     f32_to_bf16_avx512(key, ik_[l].data() + size_t(row) * kIdxDim, kIdxDim);
                                 }
@@ -790,9 +824,71 @@ public:
                     const auto ti = Clock::now();
                     const bool is_cand_src = (int32_t(l) == cand_src_);
                     const bool is_cand_flt = (cand_src_ >= 0 && int32_t(l) > cand_src_);
+                    const uint32_t eff_tasq_thresh =
+                        std::max<uint32_t>(opt_.tasq_thresh,
+                                           std::max<uint32_t>(kIdxTopK + 1u, opt_.tasq_rerank > 0u ? (opt_.tasq_rerank + 1u) : (kIdxTopK + 1u)));
                     const bool use_bh_idx = opt_.kv_fp4 && (opt_.bh_idx_thresh > 0u) &&
+                                            (!opt_.tasq_idx || T > 16u) &&
                                             (max_ncmp >= opt_.bh_idx_thresh) && (max_ncmp <= 1413120u);
-                    if (use_bh_idx) {
+                    const bool use_tasq_batch = !use_bh_idx && opt_.kv_fp4 && opt_.tasq_idx &&
+                                                (key_l < tasq_idx_.size()) && (tasq_idx_[key_l] != nullptr) &&
+                                                (max_ncmp >= eff_tasq_thresh);
+                    if (use_tasq_batch) {
+                        // Live TaSQ-128 Two-Stage Zen 5 AVX-512 Indexer (18 B/row L3-resident + exact kKvFp4p rerank!)
+                        const auto ts0 = Clock::now();
+                        auto &tidx = *tasq_idx_[key_l];
+                        const bool was_fitted = tidx.is_fitted();
+                        tidx.ensure_synced(ik_fp4p_[key_l].data(), max_ncmp);
+                        if (!was_fitted && tidx.is_fitted()) ++prof_.tasq_calibs;
+                        prof_.tasq_sync_ms += ms_since(ts0);
+
+                        std::vector<float> sc_buf;
+                        std::vector<uint32_t> rid_buf;
+                        for (uint32_t t = 0; t < T; ++t) {
+                            const uint32_t nc = (p0 + t + 1u) / lw.ratio;
+                            if (nc <= kIdxTopK) {
+                                cur_nsel[t] = nc;
+                                for (uint32_t r = 0; r < nc; ++r) cur_sel[size_t(t) * kIdxTopK + r] = r;
+                                if (is_cand_src) cur_ncand[t] = 0u;
+                                continue;
+                            }
+                            float w32[kIdxHeads];
+                            const float *xt = x_f32.data() + size_t(t) * kDim;
+                            for (uint32_t h = 0; h < kIdxHeads; ++h) {
+                                w32[h] = dot_f32_avx512(lw.ix_proj.data() + size_t(h) * kDim, xt, kDim) * kIdxWScale;
+                            }
+                            alignas(64) uint16_t qb[kIdxHeads * kIdxDim];
+                            for (uint32_t h = 0; h < kIdxHeads; ++h) {
+                                float *qh = ix_q.data() + (size_t(t) * kIdxHeads + h) * kIdxDim;
+                                rope_tail_inplace(qh, kIdxDim, cs_use[t], false);
+                                f32_to_bf16_avx512(qh, qb + size_t(h) * kIdxDim, kIdxDim);
+                            }
+                            if (nc >= eff_tasq_thresh) {
+                                const auto tq0 = Clock::now();
+                                cur_nsel[t] = tidx.select_topk_two_stage(
+                                    qb, w32, ik_fp4p_[key_l].data(), nc, kIdxTopK, opt_.tasq_rerank,
+                                    cur_sel.data() + size_t(t) * kIdxTopK);
+                                prof_.tasq_query_ms += ms_since(tq0);
+                                ++prof_.tasq_hits;
+                                if (is_cand_src) cur_ncand[t] = 0u;
+                            } else {
+                                if (sc_buf.size() < nc) { sc_buf.resize(nc); rid_buf.resize(nc); }
+                                uint32_t cnt = 0u;
+                                const bool use_flt = is_cand_flt && (nc > kCandRows) && (cur_ncand[t] > 0u);
+                                index_score_fp4p_one_query_avx512(
+                                    qb, w32, ik_fp4p_[key_l].data(), nc,
+                                    use_flt ? (cur_cand.data() + size_t(t) * kCandBlocks) : nullptr,
+                                    use_flt ? cur_ncand[t] : 0u, sc_buf.data(), rid_buf.data(), cnt);
+                                cur_nsel[t] = select_topk_ascending(sc_buf.data(), rid_buf.data(), cnt, kIdxTopK,
+                                                                    cur_sel.data() + size_t(t) * kIdxTopK);
+                                if (is_cand_src && nc > kCandRows) {
+                                    cur_ncand[t] = select_cand_blocks_2048(sc_buf.data(), nc, cur_cand.data() + size_t(t) * kCandBlocks);
+                                } else if (is_cand_src) {
+                                    cur_ncand[t] = 0u;
+                                }
+                            }
+                        }
+                    } else if (use_bh_idx) {
                         // M10c: 4-chip 480-tile BFP8_K Indexer Top-K (73 TFLOP/s, exact full-context top-512!)
                         std::vector<uint16_t> ix_q_bf16(size_t(T) * kIdxHeads * kIdxDim);
                         std::vector<float> ix_w32(size_t(T) * kIdxHeads);
@@ -1188,7 +1284,10 @@ public:
             if (is_kv_src_[l]) {
                 const uint32_t valid_rows = (p0 + keep) / uint32_t(ratios_[l]);
                 ckv_len_[l] = valid_rows;
-                if (is_ix_src_[l]) ik_len_[l] = valid_rows;
+                if (is_ix_src_[l]) {
+                    ik_len_[l] = valid_rows;
+                    if (l < tasq_idx_.size() && tasq_idx_[l]) tasq_idx_[l]->truncate(valid_rows);
+                }
                 if (ratios_[l] == 2) {
                     cmp_state_[l] = (keep > 0u) ? cmp_snap_[l][keep - 1u] : cmp_bak_init_[l];
                 }
@@ -1700,6 +1799,1017 @@ public:
         return st;
     }
 
+    // =========================================================================
+    // M6 TRUE CONTINUOUS BATCHING (B = 1..32 Independent Multi-Sequence KV Slots)
+    // =========================================================================
+    static constexpr uint32_t kMaxBatchSlots = 32u;
+
+    struct BatchBenchResult {
+        uint32_t B = 0u;
+        uint32_t total_gen_tokens = 0u;
+        double   prefill_ms = 0.0;
+        double   decode_ms = 0.0;
+        double   agg_tok_s = 0.0;
+        double   user_tok_s = 0.0;
+        std::vector<std::vector<int32_t>> generated;
+    };
+
+    void slot_open(uint32_t slot_id) {
+        if (slot_id >= kMaxBatchSlots) throw std::out_of_range("slot_open: slot_id >= kMaxBatchSlots");
+        MultiSeqSlot &s = slots_[slot_id];
+        const uint32_t L = opt_.n_layers;
+        if (s.win_ring.size() != L) {
+            s.win_ring.resize(L);
+            s.cmp_state.resize(L);
+            s.ckv_fp4.resize(L);
+            s.ik_fp4p.resize(L);
+            s.tasq_idx.resize(L);
+            s.ckv.resize(L);
+            s.ik.resize(L);
+            s.ckv_len.assign(L, 0u);
+            s.ik_len.assign(L, 0u);
+            s.dspark_ring.resize(kDsparkBlocks);
+            for (uint32_t l = 0u; l < L; ++l) {
+                if (opt_.tasq_idx && opt_.kv_fp4 && is_kv_src_[l] && is_ix_src_[l]) {
+                    s.tasq_idx[l] = std::make_unique<TasqLive128Indexer>();
+                }
+            }
+        }
+        for (uint32_t l = 0u; l < L; ++l) {
+            s.win_ring[l].fill(0u);
+            s.cmp_state[l].fill(0.0f);
+            s.ckv_len[l] = 0u;
+            s.ik_len[l] = 0u;
+            if (is_kv_src_[l]) ensure_slot_ckv_cap(s, l, 4096u);
+            if (l < s.tasq_idx.size() && s.tasq_idx[l]) s.tasq_idx[l]->reset();
+        }
+        for (uint32_t b = 0u; b < kDsparkBlocks; ++b) s.dspark_ring[b].fill(0u);
+        s.dspark_seeded_len = 0u;
+        s.tokens.clear();
+        s.seq_len = 0u;
+        s.active = true;
+    }
+
+    void slot_free(uint32_t slot_id) {
+        if (slot_id >= kMaxBatchSlots) return;
+        slots_[slot_id].active = false;
+        slots_[slot_id].seq_len = 0u;
+        slots_[slot_id].tokens.clear();
+        for (auto &ti : slots_[slot_id].tasq_idx) {
+            if (ti) ti->reset();
+        }
+    }
+
+    uint32_t slot_seq_len(uint32_t slot_id) const {
+        return (slot_id < kMaxBatchSlots && slots_[slot_id].active) ? slots_[slot_id].seq_len : 0u;
+    }
+
+    bool slot_active(uint32_t slot_id) const {
+        return (slot_id < kMaxBatchSlots) && slots_[slot_id].active;
+    }
+
+    // Chunked prefill for slot `slot_id`: O(1) vector-header swap into active KV -> reuses full M10a/M9c/M10c/YOCO prefill!
+    void slot_prefill_chunk(uint32_t slot_id, const std::vector<int32_t> &all_tokens,
+                            uint32_t p0, uint32_t chunk_len, bool compute_head,
+                            uint32_t *greedy_out = nullptr, TopKLogits64 *top64_out = nullptr,
+                            float sample_temp = 0.0f, float sample_top_p = 1.0f,
+                            uint32_t sample_top_k = 0u, float sample_min_p = 0.0f) {
+        if (slot_id >= kMaxBatchSlots || !slots_[slot_id].active) {
+            throw std::runtime_error("slot_prefill_chunk: invalid or inactive slot");
+        }
+        if (chunk_len == 0u) return;
+        MultiSeqSlot &s = slots_[slot_id];
+        swap_slot_with_active(s);
+        // Optional prefix reuse when starting from pos 0
+        uint32_t eff_p0 = p0;
+        if (p0 == 0u && all_tokens.size() >= 32u) {
+            const uint32_t reused = try_restore_prefix_ram(all_tokens);
+            if (reused > 0u && reused < all_tokens.size()) {
+                eff_p0 = reused;
+            }
+        }
+        const uint32_t p_end = std::min<uint32_t>(uint32_t(all_tokens.size()), p0 + chunk_len);
+        const uint32_t run_len = (p_end > eff_p0) ? (p_end - eff_p0) : 0u;
+        const uint32_t seed_from = (dspark_enabled_ && p_end > kWindow) ? (p_end - kWindow) : 0u;
+        if (run_len > 0u) {
+            const uint32_t step_sz = std::max(16u, std::min(opt_.prefill_chunk, 4096u));
+            const uint32_t yoco_safe_end =
+                (opt_.yoco_kv_only && !compute_head && all_tokens.size() > (kWindow + 128u))
+                    ? uint32_t(all_tokens.size() - (kWindow + 128u))
+                    : 0u;
+            std::vector<float> pf_taps;
+            for (uint32_t p = eff_p0; p < p_end; ) {
+                const uint32_t ch = std::min(step_sz, p_end - p);
+                const bool is_last_sub = (p + ch == p_end);
+                const bool want_head = compute_head && is_last_sub;
+                const bool kv_only = (!want_head && yoco_safe_end > 0u && (p + ch) <= yoco_safe_end);
+                const bool want_taps = dspark_enabled_ && !kv_only && (p + ch > seed_from);
+                if (want_taps) pf_taps.resize(size_t(ch) * 3u * kDim);
+                if (want_head && ch > 1u) {
+                    forward_batch(all_tokens, p, ch - 1u, false, want_taps, false, nullptr, nullptr,
+                                  want_taps ? pf_taps.data() : nullptr, false);
+                    forward_batch(all_tokens, p + ch - 1u, 1u, true, want_taps, false, nullptr, greedy_out,
+                                  want_taps ? (pf_taps.data() + size_t(ch - 1u) * 3u * kDim) : nullptr,
+                                  false, top64_out, sample_temp, sample_top_p, sample_top_k, sample_min_p);
+                } else {
+                    forward_batch(all_tokens, p, ch, want_head, want_taps, false, nullptr, want_head ? greedy_out : nullptr,
+                                  want_taps ? pf_taps.data() : nullptr, kv_only, want_head ? top64_out : nullptr,
+                                  sample_temp, sample_top_p, sample_top_k, sample_min_p);
+                }
+                if (want_taps) {
+                    const uint32_t off = (p < seed_from) ? (seed_from - p) : 0u;
+                    dspark_seed(p + off, ch - off, pf_taps.data() + size_t(off) * 3u * kDim);
+                }
+                p += ch;
+            }
+        } else if (compute_head && !all_tokens.empty()) {
+            const uint32_t last_p = uint32_t(all_tokens.size() - 1u);
+            std::vector<float> tap1(dspark_enabled_ ? (3u * kDim) : 0u);
+            forward_batch(all_tokens, last_p, 1u, true, dspark_enabled_, false, nullptr, greedy_out,
+                          dspark_enabled_ ? tap1.data() : nullptr,
+                          false, top64_out, sample_temp, sample_top_p, sample_top_k, sample_min_p);
+            if (dspark_enabled_) dspark_seed(last_p, 1u, tap1.data());
+        }
+        swap_slot_with_active(s);
+    }
+
+    // TRUE Multi-Sequence Continuous Batching + Batched Speculative Verification Forward Pass!
+    // Accepts B <= 32 tokens across ANY slots:
+    //   - Distinct slot_ids[0..B-1] -> plain continuous batching (1 token per active sequence)
+    //   - Repeated consecutive slot_ids -> batched causal speculative verification (e.g. B=2 x 4=8 or B=4 x 3=12 tokens!)
+    void forward_multi_seq(const uint32_t *slot_ids, const int32_t *toks, uint32_t B,
+                           uint32_t *greedy_out,
+                           TopKLogits64 *top64_out = nullptr,
+                           float sample_temp = 0.0f, float sample_top_p = 1.0f,
+                           uint32_t sample_top_k = 0u, float sample_min_p = 0.0f,
+                           bool capture_taps = false, float *taps_out = nullptr,
+                           bool save_backup = false,
+                           const float *slot_temps = nullptr, const float *slot_top_ps = nullptr,
+                           const uint32_t *slot_top_ks = nullptr, const float *slot_min_ps = nullptr,
+                           const float *slot_rep_pens = nullptr) {
+        using Clock = std::chrono::steady_clock;
+        if (B == 0u) return;
+        if (B > kMaxBatchSlots) throw std::invalid_argument("forward_multi_seq: B > kMaxBatchSlots");
+        const auto t_fwd0 = Clock::now();
+        const uint32_t L = opt_.n_layers;
+
+        MultiSeqSlot *sl[kMaxBatchSlots];
+        uint32_t pos_arr[kMaxBatchSlots];
+        uint32_t local_j[kMaxBatchSlots];
+        uint32_t slot_p0[kMaxBatchSlots]{};
+        uint32_t slot_cnt[kMaxBatchSlots]{};
+        uint32_t slot_cur[kMaxBatchSlots]{};
+        bool slot_touched[kMaxBatchSlots]{};
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t sid = slot_ids[b];
+            if (sid >= kMaxBatchSlots || !slots_[sid].active) {
+                throw std::runtime_error("forward_multi_seq: invalid or inactive slot " + std::to_string(sid));
+            }
+            sl[b] = &slots_[sid];
+            if (!slot_touched[sid]) {
+                slot_touched[sid] = true;
+                slot_p0[sid] = sl[b]->seq_len;
+                slot_cur[sid] = sl[b]->seq_len;
+                slot_cnt[sid] = 0u;
+            }
+            pos_arr[b] = slot_cur[sid]++;
+            local_j[b] = slot_cnt[sid]++;
+            if (sl[b]->tokens.size() <= pos_arr[b]) sl[b]->tokens.resize(pos_arr[b] + 1u);
+            sl[b]->tokens[pos_arr[b]] = toks[b];
+        }
+
+        if (save_backup) {
+            for (uint32_t sid = 0u; sid < kMaxBatchSlots; ++sid) {
+                if (!slot_touched[sid]) continue;
+                MultiSeqSlot &s = slots_[sid];
+                const uint32_t k_s = slot_cnt[sid];
+                const uint32_t p0_s = slot_p0[sid];
+                if (s.ring_bak.size() != L) {
+                    s.ring_bak.resize(L);
+                    s.cmp_bak_init.resize(L);
+                    s.cmp_snap.resize(L);
+                }
+                for (uint32_t l = 0u; l < L; ++l) {
+                    if (s.ring_bak[l].size() < size_t(k_s) * kHeadDim) s.ring_bak[l].resize(size_t(k_s) * kHeadDim);
+                    for (uint32_t j = 0u; j < k_s; ++j) {
+                        std::memcpy(s.ring_bak[l].data() + size_t(j) * kHeadDim,
+                                    s.win_ring[l].data() + size_t((p0_s + j) % kWindow) * kHeadDim,
+                                    kHeadDim * sizeof(uint16_t));
+                    }
+                    if (is_kv_src_[l] && ratios_[l] == 2) {
+                        s.cmp_bak_init[l] = s.cmp_state[l];
+                        if (s.cmp_snap[l].size() < k_s) s.cmp_snap[l].resize(k_s);
+                    }
+                }
+            }
+        }
+
+        auto &H = fwd_sc_.H;
+        auto &pre = fwd_sc_.pre;
+        auto &eng_in_bf16 = fwd_sc_.eng_in_bf16;
+        auto &mhc_p = fwd_sc_.mhc_p;
+        auto &mhc_prev = fwd_sc_.mhc_prev;
+        auto &x_bf16 = fwd_sc_.x_bf16;
+        auto &x_f32 = fwd_sc_.x_f32;
+        auto &y_f32 = fwd_sc_.y_f32;
+        auto &wa_out = fwd_sc_.wa_out;
+        auto &q_norm_bf16 = fwd_sc_.q_norm_bf16;
+        auto &q_64h_bf16 = fwd_sc_.q_64h_bf16;
+        auto &o_64h_bf16 = fwd_sc_.o_64h_bf16;
+        auto &router_logits = fwd_sc_.router_logits;
+        auto &wptrs_buf = fwd_sc_.wptrs_buf;
+        auto &nwin_buf = fwd_sc_.nwin_buf;
+        auto &cur_sel = fwd_sc_.cur_sel;
+        auto &cur_nsel = fwd_sc_.cur_nsel;
+        auto &cur_cand = fwd_sc_.cur_cand;
+        auto &cur_ncand = fwd_sc_.cur_ncand;
+        auto &ekv = fwd_sc_.ekv;
+        auto &cs_plain = fwd_sc_.cs_plain;
+        auto &cs_yarn = fwd_sc_.cs_yarn;
+        auto &cs_yarn_prev = fwd_sc_.cs_yarn_prev;
+        fwd_sc_.ensure(B);
+
+        // 1. Batched Token Embeddings across B sequences
+        std::memset(pre.data(), 0, size_t(B) * kHc * sizeof(float));
+        #pragma omp parallel for schedule(static) if (B >= 2u)
+        for (uint32_t b = 0u; b < B; ++b) {
+            const uint32_t tok = uint32_t(toks[b]);
+            float *ht = H.data() + size_t(b) * kHc * kDim;
+            ds41_dequant(embd_->type, reinterpret_cast<const uint8_t *>(embd_->data) + size_t(tok) * embd_rb_, ht, kDim);
+            for (uint32_t j = 1u; j < kHc; ++j) std::memcpy(ht + size_t(j) * kDim, ht, kDim * sizeof(float));
+            pre[size_t(b) * kHc] = 1.0f;
+        }
+
+        // 2. Batched Engram lookups across each slot's own token history
+        {
+            const auto te0 = Clock::now();
+            for (uint32_t k = 0u; k < 2u; ++k) {
+                if (engram_layers_[k] >= L) continue;
+                #pragma omp parallel for schedule(static) if (B >= 2u)
+                for (uint32_t b = 0u; b < B; ++b) {
+                    int64_t rows[2][kEngramRows];
+                    engram_rows(sl[b]->tokens, pos_arr[b], rows);
+                    float rbuf[kEngramDim];
+                    for (uint32_t j = 0u; j < kEngramRows; ++j) {
+                        ds41_dequant(etab_type_[k], etab_data_[k] + size_t(rows[k][j]) * etab_rb_[k], rbuf, kEngramDim);
+                        f32_to_bf16_avx512(rbuf, eng_in_bf16[k].data() + size_t(b) * kEngramIn + size_t(j) * kEngramDim, kEngramDim);
+                    }
+                }
+            }
+            prof_.engram_ms += ms_since(te0);
+        }
+
+        for (uint32_t b = 0u; b < B; ++b) {
+            cs_plain[b] = rope_.row(pos_arr[b], false);
+            cs_yarn[b] = rope_.row(pos_arr[b], true);
+            cs_yarn_prev[b] = rope_.row((pos_arr[b] > 0u) ? (pos_arr[b] - 1u) : 0u, true);
+        }
+
+        bool pending_ffn_post = false;
+        const uint8_t *ckv_fp4_ptrs[kMaxBatchSlots]{};
+        const uint16_t *ckv_bf16_ptrs[kMaxBatchSlots]{};
+
+        for (uint32_t l = 0u; l < L; ++l) {
+            const LayerW &lw = layers_[l];
+            const bool is_engram_l = (l == engram_layers_[0] || l == engram_layers_[1]);
+            const bool is_tap_l = (capture_taps && taps_out != nullptr && l >= 37u && l <= 39u);
+            if (pending_ffn_post && (is_engram_l || is_tap_l)) {
+                const auto tm = Clock::now();
+                mhc_post_batch_avx512(H.data(), pre.data(), y_f32.data(), mhc_prev.data(), B);
+                prof_.cpu_mhc_ms += ms_since(tm);
+                pending_ffn_post = false;
+            }
+            for (uint32_t k = 0u; k < 2u; ++k) {
+                if (l == engram_layers_[k]) {
+                    const auto te = Clock::now();
+                    tp4_.exec_col_to_f32(eng_wkv_run_[k], eng_in_bf16[k].data(), kEngramIn, kEngramOut / kChips, B, ekv.data());
+                    engram_gate_add_batch_avx512(H.data(), ekv.data(), eng_qk_[k].data(), B, eps_);
+                    prof_.engram_ms += ms_since(te);
+                }
+            }
+            if (is_tap_l) {
+                const uint32_t ti = l - 37u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const float *ht = H.data() + size_t(b) * kHc * kDim;
+                    float *dst = taps_out + (size_t(b) * 3u + ti) * kDim;
+                    for (uint32_t d = 0u; d < kDim; ++d) {
+                        dst[d] = 0.25f * (ht[d] + ht[kDim + d] + ht[2u * kDim + d] + ht[3u * kDim + d]);
+                    }
+                }
+            }
+
+            // Attention Pre-mHC + RMSNorm
+            {
+                const auto tm = Clock::now();
+                mhc_post_pre_fused_avx512(H.data(), pre.data(),
+                                          pending_ffn_post ? y_f32.data() : nullptr,
+                                          pending_ffn_post ? mhc_prev.data() : nullptr,
+                                          B, lw.hc_attn_fn, lw.hc_attn_scale.data(),
+                                          lw.hc_attn_base.data(), lw.attn_norm.data(), eps_, hc_eps_, hc_iters_,
+                                          opt_.cpu_quant_f32, mhc_p.data(), x_bf16.data(),
+                                          lw.ix_src ? x_f32.data() : nullptr);
+                pending_ffn_post = false;
+                prof_.cpu_mhc_ms += ms_since(tm);
+            }
+
+            // Batched 4-chip wq_a + wkv (+ cmp_kv + cmp_gate)
+            const uint32_t wa_rows_chip = lw.wqa_kv_rows_chip;
+            {
+                const auto td = Clock::now();
+                tp4_.exec_col_to_f32(lw.run_wqa_kv, x_bf16.data(), kDim, wa_rows_chip, B, wa_out.data());
+                prof_.bh_dense_ms += ms_since(td);
+            }
+
+            // Per-slot KV + compressor update
+            const bool compressed = (lw.ratio > 0u);
+            const auto &cs_use = compressed ? cs_yarn : cs_plain;
+            {
+                const auto ta = Clock::now();
+                for (uint32_t b = 0u; b < B; ++b) {
+                    MultiSeqSlot &sb = *sl[b];
+                    const uint32_t pos = pos_arr[b];
+                    alignas(64) float qa[kQLora], kv[kHeadDim], ckv_v[kHeadDim], cgate_v[kHeadDim];
+                    for (uint32_t c = 0u; c < kChips; ++c) {
+                        const float *sc = wa_out.data() + (size_t(b) * kChips + c) * wa_rows_chip;
+                        std::memcpy(qa + c * 320u, sc, 320u * sizeof(float));
+                        std::memcpy(kv + c * 128u, sc + 320u, 128u * sizeof(float));
+                        if (lw.kv_src) {
+                            std::memcpy(ckv_v + c * 128u, sc + 448u, 128u * sizeof(float));
+                            if (lw.ratio == 2u) std::memcpy(cgate_v + c * 128u, sc + 576u, 128u * sizeof(float));
+                        }
+                    }
+                    rms_norm_f32_to_bf16_avx512(qa, lw.q_norm.data(), q_norm_bf16.data() + size_t(b) * kQLora, kQLora, eps_);
+                    rms_norm_f32_avx512(kv, lw.kv_norm.data(), kv, kHeadDim, eps_);
+                    rope_tail_inplace(kv, kHeadDim, cs_use[b], false);
+                    f32_to_bf16_avx512(kv, sb.win_ring[l].data() + size_t(pos % kWindow) * kHeadDim, kHeadDim);
+
+                    if (lw.kv_src) {
+                        alignas(64) float lat[kHeadDim];
+                        bool emit = false;
+                        if (lw.ratio == 2u) {
+                            const uint32_t st = pos & 1u;
+                            std::memcpy(sb.cmp_state[l].data() + size_t(st) * kHeadDim, ckv_v, kHeadDim * sizeof(float));
+                            std::memcpy(sb.cmp_state[l].data() + size_t(2u + st) * kHeadDim, cgate_v, kHeadDim * sizeof(float));
+                            if (save_backup) sb.cmp_snap[l][local_j[b]] = sb.cmp_state[l];
+                            if (st == 1u) {
+                                cmp_pool2_avx512(sb.cmp_state[l].data(), sb.cmp_state[l].data() + kHeadDim,
+                                                 sb.cmp_state[l].data() + 2u * kHeadDim, sb.cmp_state[l].data() + 3u * kHeadDim, lat);
+                                emit = true;
+                            }
+                        } else {
+                            std::memcpy(lat, ckv_v, kHeadDim * sizeof(float));
+                            emit = true;
+                        }
+                        if (emit) {
+                            rms_norm_f32_avx512(lat, lw.cmp_norm.data(), lat, kHeadDim, eps_);
+                            const uint32_t row = pos / lw.ratio;
+                            ensure_slot_ckv_cap(sb, l, row + 64u);
+                            const float *cs_g = (lw.ratio == 2u) ? cs_yarn_prev[b] : cs_yarn[b];
+                            if (lw.ix_src) {
+                                alignas(64) float key[kIdxDim];
+                                for (uint32_t i = 0u; i < kIdxDim; ++i) {
+                                    key[i] = dot_f32_avx512(lw.ix_wk.data() + size_t(i) * kHeadDim, lat, kHeadDim);
+                                }
+                                rms_norm_f32_avx512(key, lw.ix_k_norm.data(), key, kIdxDim, eps_);
+                                rope_tail_inplace(key, kIdxDim, cs_g, false);
+                                if (opt_.kv_fp4) {
+                                    quantize_ik_fp4p_row128(key, sb.ik_fp4p[l].data() + size_t(row) * kKvFp4pRowBytes);
+                                    if (l < sb.tasq_idx.size() && sb.tasq_idx[l] && row < sb.tasq_idx[l]->num_encoded()) {
+                                        sb.tasq_idx[l]->truncate(row);
+                                    }
+                                } else {
+                                    f32_to_bf16_avx512(key, sb.ik[l].data() + size_t(row) * kIdxDim, kIdxDim);
+                                }
+                                if (row + 1u > sb.ik_len[l]) sb.ik_len[l] = row + 1u;
+                            }
+                            rope_tail_inplace(lat, kHeadDim, cs_g, false);
+                            if (opt_.kv_fp4) {
+                                quantize_ckv_fp4_row512(lat, sb.ckv_fp4[l].data() + size_t(row) * kKvFp4RowBytes);
+                            } else {
+                                f32_to_bf16_avx512(lat, sb.ckv[l].data() + size_t(row) * kHeadDim, kHeadDim);
+                            }
+                            if (row + 1u > sb.ckv_len[l]) sb.ckv_len[l] = row + 1u;
+                        }
+                    }
+                }
+                prof_.cpu_attn_ms += ms_since(ta);
+            }
+
+            // Batched 4-chip wq_b [B, 64, 512]
+            {
+                const auto td = Clock::now();
+                tp4_.exec_col_bf16(lw.run_wqb, q_norm_bf16.data(), kQLora, (kHeads * kHeadDim) / kChips, B, q_64h_bf16.data());
+                prof_.bh_dense_ms += ms_since(td);
+            }
+
+            // Per-slot Indexer across B sequences
+            if (lw.ix_src) {
+                const uint32_t key_l = lw.ik_owner_layer;
+                uint32_t max_nc = 0u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    max_nc = std::max(max_nc, (pos_arr[b] + 1u) / lw.ratio);
+                }
+                if (max_nc <= kIdxTopK) {
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        const uint32_t nc = (pos_arr[b] + 1u) / lw.ratio;
+                        cur_nsel[b] = nc;
+                        for (uint32_t r = 0u; r < nc; ++r) cur_sel[size_t(b) * kIdxTopK + r] = r;
+                    }
+                } else {
+                    std::vector<float> ix_q(size_t(B) * kIdxHeads * kIdxDim);
+                    {
+                        const auto td = Clock::now();
+                        tp4_.exec_col_to_f32(lw.run_ix_wqb, q_norm_bf16.data(), kQLora, (kIdxHeads * kIdxDim) / kChips, B, ix_q.data());
+                        prof_.bh_dense_ms += ms_since(td);
+                    }
+                    const auto ti = Clock::now();
+                    const bool is_cand_src = (int32_t(l) == cand_src_);
+                    const bool is_cand_flt = (cand_src_ >= 0 && int32_t(l) > cand_src_);
+                    std::vector<float> sc_buf;
+                    std::vector<uint32_t> rid_buf;
+                    const uint32_t eff_tasq_thresh =
+                        std::max<uint32_t>(opt_.tasq_thresh,
+                                           std::max<uint32_t>(kIdxTopK + 1u, opt_.tasq_rerank > 0u ? (opt_.tasq_rerank + 1u) : (kIdxTopK + 1u)));
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        const uint32_t nc = (pos_arr[b] + 1u) / lw.ratio;
+                        if (nc <= kIdxTopK) {
+                            cur_nsel[b] = nc;
+                            for (uint32_t r = 0u; r < nc; ++r) cur_sel[size_t(b) * kIdxTopK + r] = r;
+                            if (is_cand_src) cur_ncand[b] = 0u;
+                            continue;
+                        }
+                        float w32[kIdxHeads];
+                        const float *xt = x_f32.data() + size_t(b) * kDim;
+                        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+                            w32[h] = dot_f32_avx512(lw.ix_proj.data() + size_t(h) * kDim, xt, kDim) * kIdxWScale;
+                        }
+                        alignas(64) uint16_t qb[kIdxHeads * kIdxDim];
+                        for (uint32_t h = 0u; h < kIdxHeads; ++h) {
+                            float *qh = ix_q.data() + (size_t(b) * kIdxHeads + h) * kIdxDim;
+                            rope_tail_inplace(qh, kIdxDim, cs_use[b], false);
+                            f32_to_bf16_avx512(qh, qb + size_t(h) * kIdxDim, kIdxDim);
+                        }
+                        const bool use_tasq = opt_.kv_fp4 && opt_.tasq_idx &&
+                                              (key_l < sl[b]->tasq_idx.size()) && (sl[b]->tasq_idx[key_l] != nullptr) &&
+                                              (nc >= eff_tasq_thresh);
+                        if (use_tasq) {
+                            const auto ts0 = Clock::now();
+                            auto &tidx = *sl[b]->tasq_idx[key_l];
+                            const bool was_fitted = tidx.is_fitted();
+                            tidx.ensure_synced(sl[b]->ik_fp4p[key_l].data(), nc);
+                            if (!was_fitted && tidx.is_fitted()) ++prof_.tasq_calibs;
+                            prof_.tasq_sync_ms += ms_since(ts0);
+                            const auto tq0 = Clock::now();
+                            cur_nsel[b] = tidx.select_topk_two_stage(
+                                qb, w32, sl[b]->ik_fp4p[key_l].data(), nc, kIdxTopK, opt_.tasq_rerank,
+                                cur_sel.data() + size_t(b) * kIdxTopK);
+                            prof_.tasq_query_ms += ms_since(tq0);
+                            ++prof_.tasq_hits;
+                            if (is_cand_src) cur_ncand[b] = 0u;
+                            continue;
+                        }
+                        uint32_t cnt = 0u;
+                        const bool use_bh_idx = !opt_.tasq_idx && opt_.kv_fp4 && (opt_.bh_idx_thresh > 0u) &&
+                                                (nc >= opt_.bh_idx_thresh) && (nc <= 1413120u);
+                        if (use_bh_idx) {
+                            const int32_t qlim = int32_t(nc);
+                            const uint64_t slot_ep = (kv_epoch_ << 8) | uint64_t(slot_ids[b] + 1u);
+                            tp4_.exec_index_topk_fp4p_tp4(key_l, slot_ep, sl[b]->ik_fp4p[key_l].data(), nc,
+                                                          qb, w32, &qlim, 1u, kIdxTopK,
+                                                          cur_sel.data() + size_t(b) * kIdxTopK, &cur_nsel[b]);
+                            if (is_cand_src) cur_ncand[b] = 0u;
+                            continue;
+                        }
+                        if (sc_buf.size() < nc) { sc_buf.resize(nc); rid_buf.resize(nc); }
+                        const bool use_flt = is_cand_flt && (nc > kCandRows) && (cur_ncand[b] > 0u);
+                        if (opt_.kv_fp4) {
+                            index_score_fp4p_one_query_avx512(
+                                qb, w32, sl[b]->ik_fp4p[key_l].data(), nc,
+                                use_flt ? (cur_cand.data() + size_t(b) * kCandBlocks) : nullptr,
+                                use_flt ? cur_ncand[b] : 0u, sc_buf.data(), rid_buf.data(), cnt);
+                        } else {
+                            index_score_one_query_avx512(
+                                qb, w32, sl[b]->ik[key_l].data(), nc,
+                                use_flt ? (cur_cand.data() + size_t(b) * kCandBlocks) : nullptr,
+                                use_flt ? cur_ncand[b] : 0u, sc_buf.data(), rid_buf.data(), cnt);
+                        }
+                        cur_nsel[b] = select_topk_ascending(sc_buf.data(), rid_buf.data(), cnt, kIdxTopK,
+                                                            cur_sel.data() + size_t(b) * kIdxTopK);
+                        if (is_cand_src && nc > kCandRows) {
+                            cur_ncand[b] = select_cand_blocks_2048(sc_buf.data(), nc, cur_cand.data() + size_t(b) * kCandBlocks);
+                        } else if (is_cand_src) {
+                            cur_ncand[b] = 0u;
+                        }
+                    }
+                    prof_.cpu_idx_ms += ms_since(ti);
+                }
+            }
+
+            // Unified OpenMP Multi-Sequence Flash Sparse Attention across all B slots!
+            {
+                const auto ta = Clock::now();
+                const uint32_t ckv_l = lw.ckv_owner_layer;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t sid = slot_ids[b];
+                    const uint32_t p0_s = slot_p0[sid];
+                    const uint32_t k_s = slot_cnt[sid];
+                    const uint32_t pos = pos_arr[b];
+                    const uint32_t nw = std::min(pos + 1u, kWindow);
+                    const uint32_t w_start = (pos + 1u > kWindow) ? (pos + 1u - kWindow) : 0u;
+                    nwin_buf[b] = nw;
+                    for (uint32_t i = 0u; i < nw; ++i) {
+                        const uint32_t w_abs = w_start + i;
+                        if (save_backup && w_abs < p0_s && w_abs + kWindow >= p0_s && w_abs + kWindow < p0_s + k_s) {
+                            wptrs_buf[size_t(b) * kWindow + i] =
+                                sl[b]->ring_bak[l].data() + size_t(w_abs + kWindow - p0_s) * kHeadDim;
+                        } else {
+                            wptrs_buf[size_t(b) * kWindow + i] =
+                                sl[b]->win_ring[l].data() + size_t(w_abs % kWindow) * kHeadDim;
+                        }
+                    }
+                    if (compressed) {
+                        ckv_fp4_ptrs[b] = opt_.kv_fp4 ? sl[b]->ckv_fp4[ckv_l].data() : nullptr;
+                        ckv_bf16_ptrs[b] = opt_.kv_fp4 ? nullptr : sl[b]->ckv[ckv_l].data();
+                    } else {
+                        ckv_fp4_ptrs[b] = nullptr;
+                        ckv_bf16_ptrs[b] = nullptr;
+                    }
+                }
+                if (opt_.kv_fp4) {
+                    sparse_attn_fp4_batch_avx512(q_64h_bf16.data(), B, wptrs_buf.data(), nwin_buf.data(), kWindow,
+                                                 nullptr, compressed ? cur_sel.data() : nullptr,
+                                                 compressed ? cur_nsel.data() : nullptr, kIdxTopK,
+                                                 lw.sinks.data(), cs_use.data(), o_64h_bf16.data(),
+                                                 compressed ? ckv_fp4_ptrs : nullptr);
+                } else {
+                    sparse_attn_bf16_batch_avx512(q_64h_bf16.data(), B, wptrs_buf.data(), nwin_buf.data(), kWindow,
+                                                  nullptr, compressed ? cur_sel.data() : nullptr,
+                                                  compressed ? cur_nsel.data() : nullptr, kIdxTopK,
+                                                  lw.sinks.data(), cs_use.data(), o_64h_bf16.data(),
+                                                  compressed ? ckv_bf16_ptrs : nullptr);
+                }
+                prof_.cpu_attn_ms += ms_since(ta);
+            }
+
+            // Batched 4-chip wo_a + wo_b
+            {
+                const auto td = Clock::now();
+                tp4_.exec_woa_wob_kshard_tp4(lw.run_woa0, lw.run_woa1, lw.run_wob, o_64h_bf16.data(), B, y_f32.data());
+                prof_.bh_dense_ms += ms_since(td);
+            }
+
+            // Post-Attn + Pre-FFN mHC
+            {
+                const auto tm = Clock::now();
+                const bool need_x_f32 = (!opt_.bh_router || opt_.vram_budget_pct < 100u ||
+                                         opt_.expert_mode == ExpertMode::Bfp4Offload || opt_.expert_mode == ExpertMode::Iq3Offload);
+                mhc_post_pre_fused_avx512(H.data(), pre.data(), y_f32.data(), mhc_p.data(), B,
+                                          lw.hc_ffn_fn, lw.hc_ffn_scale.data(), lw.hc_ffn_base.data(),
+                                          lw.ffn_norm.data(), eps_, hc_eps_, hc_iters_,
+                                          opt_.cpu_quant_f32, mhc_prev.data(), x_bf16.data(),
+                                          need_x_f32 ? x_f32.data() : nullptr);
+                prof_.cpu_mhc_ms += ms_since(tm);
+            }
+
+            // Batched Router + Batched 4-chip MoE:
+            //   - B <= 8: zero-malloc L1-resident BH_CMD_MOE_LAYER (dist_swi + 8-row SrcB xpack, 1 doorbell!)
+            //   - B >= 9: M10a BH_CMD_PREFILL_MOE (Y_L1 + WCACHE + SUB64, 100% expert coalescing across ALL B<=32 users!)
+            const uint32_t hot_st = tp4_.n_hot_slots() ? tp4_.hot_pool(0).slot_stride : 0u;
+            const uint32_t cold_st = tp4_.n_cold_slots() ? tp4_.cold_pool(0).slot_stride : 0u;
+            const uint16_t eflag = (lw.clamp <= 0.0f) ? BH_MOE_ENTRY_FLAG_NO_CLAMP : 0u;
+    // Switch crossover to B <= 16 BH_CMD_MOE_LAYER (8+8 xpack) vs B >= 17 M10a PREFILL_MOE (213+ tok/s @ B=32)
+            if (B <= 16u) {
+                BhMoeExpertEntry hot_ent[128], cold_ent[128];
+                uint32_t n_hot_e = 0u, n_cold_e = 0u;
+                struct CpuGrp { uint32_t exp_id; std::vector<uint16_t> toks; std::vector<float> wts; };
+                std::vector<CpuGrp> cpu_off;
+                {
+                    const auto tr = Clock::now();
+                    if (opt_.bh_router) {
+                        tp4_.exec_col_to_f32(lw.run_router, x_bf16.data(), kDim, kExperts / kChips, B, router_logits.data());
+                    } else {
+                        gemv_q8_batch_avx512(lw.router_w, x_f32.data(), B, router_logits.data(), opt_.cpu_quant_f32);
+                    }
+                    int16_t gmap[kExperts];
+                    std::memset(gmap, 0xFF, sizeof(gmap));
+                    uint32_t ids[kTopK];
+                    float wts[kTopK];
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        route_topk_generic(router_logits.data() + size_t(b) * kExperts, lw.router_bias.data(),
+                                           kExperts, kTopK, ids, wts);
+                        for (uint32_t q = 0u; q < kTopK; ++q) {
+                            const uint32_t e = ids[q];
+                            const uint32_t gid = l * kExperts + e;
+                            if (gid < exp_hits_.size()) ++exp_hits_[gid];
+                            lfu_tracker_.record_hit(gid);
+                            const ExpertSlotLoc loc = exp_loc_[gid];
+                            if (loc.tier == ExpertTier::Hot) {
+                                ++prof_.hot_hits;
+                                int16_t idx = gmap[e];
+                                if (idx < 0) {
+                                    idx = int16_t(n_hot_e++);
+                                    gmap[e] = idx;
+                                    auto &en = hot_ent[idx];
+                                    en = BhMoeExpertEntry{};
+                                    en.run_gu = Tp4Accel::kRunHotGu;
+                                    en.run_dn = Tp4Accel::kRunHotDn;
+                                    en.dram_delta_gu = loc.slot * hot_st;
+                                    en.dram_delta_dn = loc.slot * hot_st;
+                                    en.flags = eflag;
+                                }
+                                auto &en = hot_ent[idx];
+                                en.tok_idx[en.n_tok] = uint8_t(b);
+                                en.weight[en.n_tok] = wts[q];
+                                ++en.n_tok;
+                            } else if (loc.tier == ExpertTier::Cold) {
+                                ++prof_.cold_hits;
+                                int16_t idx = gmap[e];
+                                if (idx < 0) {
+                                    idx = int16_t(n_cold_e++);
+                                    gmap[e] = idx;
+                                    auto &en = cold_ent[idx];
+                                    en = BhMoeExpertEntry{};
+                                    en.run_gu = Tp4Accel::kRunColdGu;
+                                    en.run_dn = Tp4Accel::kRunColdDn;
+                                    en.dram_delta_gu = loc.slot * cold_st;
+                                    en.dram_delta_dn = loc.slot * cold_st;
+                                    en.flags = eflag;
+                                }
+                                auto &en = cold_ent[idx];
+                                en.tok_idx[en.n_tok] = uint8_t(b);
+                                en.weight[en.n_tok] = wts[q];
+                                ++en.n_tok;
+                            } else {
+                                ++prof_.cpu_hits;
+                                int16_t idx = gmap[e];
+                                if (idx < 0) {
+                                    idx = int16_t(cpu_off.size());
+                                    gmap[e] = idx;
+                                    cpu_off.push_back(CpuGrp{e, {}, {}});
+                                }
+                                cpu_off[size_t(idx)].toks.push_back(uint16_t(b));
+                                cpu_off[size_t(idx)].wts.push_back(wts[q]);
+                            }
+                        }
+                    }
+                    prof_.cpu_route_ms += ms_since(tr);
+                }
+                {
+                    const auto tmo = Clock::now();
+                    BhMoeExpertEntry ment[128];
+                    uint32_t n_ment = 0u;
+                    if (n_hot_e) { std::memcpy(ment, hot_ent, n_hot_e * sizeof(BhMoeExpertEntry)); n_ment += n_hot_e; }
+                    if (n_cold_e) { std::memcpy(ment + n_ment, cold_ent, n_cold_e * sizeof(BhMoeExpertEntry)); n_ment += n_cold_e; }
+                    {
+                        BhMoeExpertEntry &sh = ment[n_ment++];
+                        sh = BhMoeExpertEntry{};
+                        sh.run_gu = uint16_t(lw.run_sh_gu);
+                        sh.run_dn = uint16_t(lw.run_sh_dn);
+                        sh.n_tok = uint16_t(B);
+                        sh.flags = (lw.clamp_sh <= 0.0f) ? BH_MOE_ENTRY_FLAG_NO_CLAMP : 0u;
+                        for (uint32_t b = 0u; b < B; ++b) {
+                            sh.tok_idx[b] = uint8_t(b);
+                            sh.weight[b] = 1.0f;
+                        }
+                    }
+                    tp4_.exec_moe_layer_tp4(x_bf16.data(), B, ment, n_ment, y_f32.data(), lw.clamp, nullptr);
+                    if (!cpu_off.empty()) {
+                        run_cpu_offload_prefill(l, cpu_off, x_f32.data(), B, lw.clamp, y_f32.data());
+                    }
+                    prof_.bh_moe_ms += ms_since(tmo);
+                }
+            } else {
+                // B = 9..32: M10a GDDR6-resident BH_CMD_PREFILL_MOE (Y_L1 + WCACHE + 100% expert coalescing across ALL B users!)
+                struct ExpGroup {
+                    uint32_t exp_id;
+                    ExpertSlotLoc loc;
+                    std::vector<uint16_t> toks;
+                    std::vector<float> wts;
+                };
+                std::vector<ExpGroup> bh_hot, bh_cold, cpu_off;
+                {
+                    const auto tr = Clock::now();
+                    if (opt_.bh_router) {
+                        tp4_.exec_col_to_f32(lw.run_router, x_bf16.data(), kDim, kExperts / kChips, B, router_logits.data());
+                    } else {
+                        gemv_q8_batch_avx512(lw.router_w, x_f32.data(), B, router_logits.data(), opt_.cpu_quant_f32);
+                    }
+                    int32_t gmap[kExperts];
+                    std::memset(gmap, 0xFF, sizeof(gmap));
+                    uint32_t ids[kTopK];
+                    float wts[kTopK];
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        route_topk_generic(router_logits.data() + size_t(b) * kExperts, lw.router_bias.data(),
+                                           kExperts, kTopK, ids, wts);
+                        for (uint32_t q = 0u; q < kTopK; ++q) {
+                            const uint32_t e = ids[q];
+                            const uint32_t gid = l * kExperts + e;
+                            if (gid < exp_hits_.size()) ++exp_hits_[gid];
+                            lfu_tracker_.record_hit(gid);
+                            const ExpertSlotLoc loc = exp_loc_[gid];
+                            auto &vec = (loc.tier == ExpertTier::Hot) ? bh_hot
+                                        : ((loc.tier == ExpertTier::Cold) ? bh_cold : cpu_off);
+                            if (loc.tier == ExpertTier::Hot) ++prof_.hot_hits;
+                            else if (loc.tier == ExpertTier::Cold) ++prof_.cold_hits;
+                            else ++prof_.cpu_hits;
+                            if (gmap[e] < 0) {
+                                gmap[e] = int32_t(vec.size());
+                                vec.push_back(ExpGroup{e, loc, {}, {}});
+                            }
+                            auto &g = vec[size_t(gmap[e])];
+                            g.toks.push_back(uint16_t(b));
+                            g.wts.push_back(wts[q]);
+                        }
+                    }
+                    prof_.cpu_route_ms += ms_since(tr);
+                }
+                const auto tmo = Clock::now();
+                std::vector<BhPrefillMoeEntry> pent;
+                std::vector<uint16_t> pids;
+                std::vector<float> pwts;
+                pent.reserve(bh_hot.size() + bh_cold.size() + 1u);
+                pids.reserve(size_t(B) * (kTopK + 1u));
+                pwts.reserve(size_t(B) * (kTopK + 1u));
+                auto append_groups = [&](const std::vector<ExpGroup> &gs, uint16_t r_gu, uint16_t r_dn, uint32_t stride) {
+                    for (const auto &g : gs) {
+                        BhPrefillMoeEntry pe{};
+                        pe.run_gu = r_gu;
+                        pe.run_dn = r_dn;
+                        pe.dram_delta_gu = g.loc.slot * stride;
+                        pe.dram_delta_dn = g.loc.slot * stride;
+                        pe.pair_offset = uint32_t(pids.size());
+                        pe.n_tok = uint32_t(g.toks.size());
+                        pe.flags = eflag;
+                        pids.insert(pids.end(), g.toks.begin(), g.toks.end());
+                        pwts.insert(pwts.end(), g.wts.begin(), g.wts.end());
+                        pent.push_back(pe);
+                    }
+                };
+                append_groups(bh_hot, Tp4Accel::kRunHotGu, Tp4Accel::kRunHotDn, hot_st);
+                append_groups(bh_cold, Tp4Accel::kRunColdGu, Tp4Accel::kRunColdDn, cold_st);
+                {
+                    BhPrefillMoeEntry sh{};
+                    sh.run_gu = uint16_t(lw.run_sh_gu);
+                    sh.run_dn = uint16_t(lw.run_sh_dn);
+                    sh.pair_offset = uint32_t(pids.size());
+                    sh.n_tok = B;
+                    sh.flags = (lw.clamp_sh <= 0.0f) ? BH_MOE_ENTRY_FLAG_NO_CLAMP : 0u;
+                    for (uint32_t b = 0u; b < B; ++b) { pids.push_back(uint16_t(b)); pwts.push_back(1.0f); }
+                    pent.push_back(sh);
+                }
+                tp4_.exec_prefill_moe_tp4(x_bf16.data(), B, pent.data(), uint32_t(pent.size()),
+                                          pids.data(), pwts.data(), uint32_t(pids.size()), y_f32.data(), lw.clamp);
+                if (!cpu_off.empty()) {
+                    run_cpu_offload_prefill(l, cpu_off, x_f32.data(), B, lw.clamp, y_f32.data());
+                }
+                prof_.bh_moe_ms += ms_since(tmo);
+            }
+            pending_ffn_post = true;
+        }
+        if (pending_ffn_post) {
+            const auto tm = Clock::now();
+            mhc_post_batch_avx512(H.data(), pre.data(), y_f32.data(), mhc_prev.data(), B);
+            prof_.cpu_mhc_ms += ms_since(tm);
+        }
+
+        for (uint32_t sid = 0u; sid < kMaxBatchSlots; ++sid) {
+            if (slot_touched[sid]) slots_[sid].seq_len = slot_cur[sid];
+        }
+
+        // Batched 4-chip LM Head across all B sequences in 1 doorbell!
+        {
+            const auto th = Clock::now();
+            collapse_norm_batch_avx512(H.data(), pre.data(), out_norm_w_.data(), B, eps_, x_bf16.data());
+            if (slot_temps != nullptr || slot_rep_pens != nullptr) {
+                const std::vector<int32_t> *hist_ptrs[kMaxBatchSlots]{};
+                for (uint32_t b = 0u; b < B; ++b) hist_ptrs[b] = &sl[b]->tokens;
+                tp4_.exec_head_per_slot_tp4(run_lm_head_, x_bf16.data(), kDim, kVocab / kChips, B,
+                                            slot_temps, slot_top_ps, slot_top_ks, slot_min_ps,
+                                            slot_rep_pens, hist_ptrs, greedy_out, top64_out);
+            } else if (top64_out != nullptr && sample_temp > 0.0f) {
+                tp4_.exec_head_top64_tp4(run_lm_head_, x_bf16.data(), kDim, kVocab / kChips, B,
+                                         sample_temp, sample_top_p, sample_top_k, sample_min_p, top64_out);
+            } else {
+                tp4_.exec_head_argmax_tp4(run_lm_head_, x_bf16.data(), kDim, kVocab / kChips, B, nullptr, greedy_out);
+            }
+            prof_.bh_head_ms += ms_since(th);
+        }
+        prof_.total_ms += ms_since(t_fwd0);
+        prof_.rounds++;
+        prof_.tokens += B;
+    }
+
+    // Exact per-slot KV rollback after batched DSpark-3 speculative verification accepted `keep` (< k_s) tokens
+    void slot_rollback_verify(uint32_t sid, uint32_t p0, uint32_t keep, uint32_t k_s) {
+        if (sid >= kMaxBatchSlots || keep >= k_s) return;
+        MultiSeqSlot &s = slots_[sid];
+        const uint32_t L = opt_.n_layers;
+        for (uint32_t l = 0u; l < L; ++l) {
+            for (uint32_t j = keep; j < k_s; ++j) {
+                std::memcpy(s.win_ring[l].data() + size_t((p0 + j) % kWindow) * kHeadDim,
+                            s.ring_bak[l].data() + size_t(j) * kHeadDim, kHeadDim * sizeof(uint16_t));
+            }
+            if (is_kv_src_[l]) {
+                const uint32_t valid_rows = (p0 + keep) / uint32_t(ratios_[l]);
+                s.ckv_len[l] = valid_rows;
+                if (is_ix_src_[l]) {
+                    s.ik_len[l] = valid_rows;
+                    if (l < s.tasq_idx.size() && s.tasq_idx[l]) s.tasq_idx[l]->truncate(valid_rows);
+                }
+                if (ratios_[l] == 2) {
+                    s.cmp_state[l] = (keep > 0u) ? s.cmp_snap[l][keep - 1u] : s.cmp_bak_init[l];
+                }
+            }
+        }
+        s.seq_len = p0 + keep;
+        s.tokens.resize(s.seq_len);
+        ++kv_epoch_;
+    }
+
+    uint32_t slot_dspark_draft(uint32_t sid, uint32_t anchor_tok, uint32_t *drafts_out, uint32_t max_depth) {
+        if (!dspark_enabled_ || sid >= kMaxBatchSlots || !slots_[sid].active) return 0u;
+        MultiSeqSlot &s = slots_[sid];
+        for (uint32_t b = 0u; b < kDsparkBlocks; ++b) std::swap(dspark_ring_[b], s.dspark_ring[b]);
+        std::swap(dspark_seeded_len_, s.dspark_seeded_len);
+        const uint32_t nd = dspark_draft(s.seq_len, anchor_tok, drafts_out, nullptr, 0.0f, 1.0f, 0u, 0.0f, nullptr, max_depth);
+        for (uint32_t b = 0u; b < kDsparkBlocks; ++b) std::swap(dspark_ring_[b], s.dspark_ring[b]);
+        std::swap(dspark_seeded_len_, s.dspark_seeded_len);
+        return nd;
+    }
+
+    void slot_dspark_seed(uint32_t sid, uint32_t p0, uint32_t n, const float *taps) {
+        if (!dspark_enabled_ || n == 0u || sid >= kMaxBatchSlots || !slots_[sid].active) return;
+        MultiSeqSlot &s = slots_[sid];
+        for (uint32_t b = 0u; b < kDsparkBlocks; ++b) std::swap(dspark_ring_[b], s.dspark_ring[b]);
+        std::swap(dspark_seeded_len_, s.dspark_seeded_len);
+        dspark_seed(p0, n, taps);
+        for (uint32_t b = 0u; b < kDsparkBlocks; ++b) std::swap(dspark_ring_[b], s.dspark_ring[b]);
+        std::swap(dspark_seeded_len_, s.dspark_seeded_len);
+    }
+
+    // End-to-end Continuous Batching Benchmark & Parity Driver (B = 1..32 concurrent requests)
+    // Automatically engages Batched DSpark-3 Speculative Decoding for B <= 4 when DSpark is enabled!
+    BatchBenchResult run_continuous_batch_bench(const std::vector<std::vector<int32_t>> &prompts,
+                                                uint32_t B, uint32_t max_new) {
+        using Clock = std::chrono::steady_clock;
+        if (B == 0u || B > kMaxBatchSlots || prompts.empty()) {
+            throw std::invalid_argument("run_continuous_batch_bench: invalid B or empty prompts");
+        }
+        BatchBenchResult res{};
+        res.B = B;
+        res.generated.resize(B);
+
+        std::vector<uint32_t> active_slots(B);
+        std::vector<int32_t> cur_toks(B, 0);
+        std::vector<bool> done(B, false);
+
+        const auto tp0 = Clock::now();
+        for (uint32_t b = 0u; b < B; ++b) {
+            const auto &pr = prompts[b % prompts.size()];
+            slot_open(b);
+            uint32_t first_tok = 0u;
+            slot_prefill_chunk(b, pr, 0u, uint32_t(pr.size()), /*compute_head=*/true, &first_tok);
+            active_slots[b] = b;
+            if (int32_t(first_tok) == int32_t(eos_)) {
+                done[b] = true;
+            } else {
+                res.generated[b].push_back(int32_t(first_tok));
+                cur_toks[b] = int32_t(first_tok);
+                ++res.total_gen_tokens;
+            }
+        }
+        res.prefill_ms = ms_since(tp0);
+
+        const bool use_batch_spec = dspark_enabled_ && (B <= 4u);
+        // Keep B * (1 + max_d) <= 8 for B >= 2 so Batched DSpark-3 ALWAYS fits in 1 single BH_CMD_MOE_LAYER 8-row xpack window!
+        const uint32_t max_d = (B == 1u) ? dspark_block_ : std::min(dspark_block_, std::max(1u, (8u / B) - 1u));
+        std::vector<float> ver_taps(use_batch_spec ? (size_t(kMaxBatchSlots) * 3u * kDim) : 0u);
+        uint32_t total_offered = 0u, total_accepted = 0u;
+
+        const auto td0 = Clock::now();
+        uint32_t dec_tokens = 0u;
+        for (;;) {
+            uint32_t act_b[kMaxBatchSlots];
+            uint32_t n_act = 0u;
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (!done[b] && res.generated[b].size() < max_new) act_b[n_act++] = b;
+            }
+            if (n_act == 0u) break;
+
+            if (use_batch_spec) {
+                // Batched DSpark-3 Speculative Decoding across all active users (B = 1..4) in ONE 4-chip verify pass!
+                uint32_t flat_slots[kMaxBatchSlots];
+                int32_t flat_toks[kMaxBatchSlots];
+                uint32_t off_b[4]{}, k_b[4]{}, p0_b[4]{}, nd_b[4]{};
+                uint32_t drafts_b[4][8]{};
+                uint32_t T_tot = 0u;
+
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t b = act_b[i];
+                    const uint32_t sid = active_slots[b];
+                    const uint32_t rem = max_new - uint32_t(res.generated[b].size());
+                    const uint32_t d_lim = (rem > 1u) ? std::min(max_d, rem - 1u) : 0u;
+                    uint32_t nd = 0u;
+                    if (d_lim > 0u) {
+                        nd = slot_dspark_draft(sid, uint32_t(cur_toks[b]), drafts_b[i], d_lim);
+                        if (opt_.suffix_lookahead && nd < d_lim) {
+                            nd = extend_verbatim_suffix(slots_[sid].tokens, drafts_b[i], nd, d_lim);
+                        }
+                    }
+                    off_b[i] = T_tot;
+                    p0_b[i] = slots_[sid].seq_len;
+                    nd_b[i] = nd;
+                    k_b[i] = 1u + nd;
+                    total_offered += nd;
+                    flat_slots[T_tot] = sid;
+                    flat_toks[T_tot++] = cur_toks[b];
+                    for (uint32_t d = 0u; d < nd; ++d) {
+                        flat_slots[T_tot] = sid;
+                        flat_toks[T_tot++] = int32_t(drafts_b[i][d]);
+                    }
+                }
+
+                uint32_t greedy_out[kMaxBatchSlots]{};
+                forward_multi_seq(flat_slots, flat_toks, T_tot, greedy_out, nullptr, 0.0f, 1.0f, 0u, 0.0f,
+                                  /*capture_taps=*/true, ver_taps.data(), /*save_backup=*/true);
+
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t b = act_b[i];
+                    const uint32_t sid = active_slots[b];
+                    const uint32_t off = off_b[i];
+                    const uint32_t nd = nd_b[i];
+                    uint32_t keep = 0u;
+                    bool stopped = false;
+                    for (uint32_t j = 0u; j <= nd; ++j) {
+                        const int32_t target_tok = int32_t(greedy_out[off + j]);
+                        ++keep;
+                        ++dec_tokens;
+                        if (target_tok == int32_t(eos_)) {
+                            stopped = true;
+                            break;
+                        }
+                        res.generated[b].push_back(target_tok);
+                        cur_toks[b] = target_tok;
+                        ++res.total_gen_tokens;
+                        if (res.generated[b].size() >= max_new) {
+                            stopped = true;
+                            break;
+                        }
+                        if (j < nd) {
+                            if (target_tok == int32_t(drafts_b[i][j])) {
+                                ++total_accepted;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if (keep < k_b[i]) slot_rollback_verify(sid, p0_b[i], keep, k_b[i]);
+                    slot_dspark_seed(sid, p0_b[i], keep, ver_taps.data() + size_t(off) * 3u * kDim);
+                    if (stopped) {
+                        done[b] = true;
+                        slot_free(sid);
+                    }
+                }
+            } else {
+                uint32_t step_slots[kMaxBatchSlots];
+                int32_t step_toks[kMaxBatchSlots];
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t b = act_b[i];
+                    step_slots[i] = active_slots[b];
+                    step_toks[i] = cur_toks[b];
+                }
+                uint32_t next_out[kMaxBatchSlots]{};
+                forward_multi_seq(step_slots, step_toks, n_act, next_out);
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t b = act_b[i];
+                    const int32_t nt = int32_t(next_out[i]);
+                    ++dec_tokens;
+                    if (nt == int32_t(eos_)) {
+                        done[b] = true;
+                        slot_free(active_slots[b]);
+                    } else {
+                        res.generated[b].push_back(nt);
+                        cur_toks[b] = nt;
+                        ++res.total_gen_tokens;
+                        if (res.generated[b].size() >= max_new) {
+                            done[b] = true;
+                            slot_free(active_slots[b]);
+                        }
+                    }
+                }
+            }
+        }
+        res.decode_ms = ms_since(td0);
+        if (use_batch_spec && total_offered > 0u) {
+            std::fprintf(stderr, "[moduqb2-CB-spec] B=%u max_d=%u | drafts accepted %u/%u (%.1f%%)\n",
+                         B, max_d, total_accepted, total_offered, 100.0 * double(total_accepted) / double(total_offered));
+        }
+        for (uint32_t b = 0u; b < B; ++b) slot_free(b);
+        res.agg_tok_s = (res.decode_ms > 0.0) ? (1000.0 * double(dec_tokens) / res.decode_ms) : 0.0;
+        res.user_tok_s = res.agg_tok_s / double(B);
+        return res;
+    }
+
 private:
     static double ms_since(std::chrono::steady_clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2152,14 +3262,17 @@ private:
         return out;
     }
 
-    // Pack one routed expert (w1, w3, w2 raw pointers) into per-chip gu[4] & dn[4] strips
+    // Pack one routed expert (w1, w3, w2 raw pointers) into per-chip gu[4] & dn[4] strips (supports M5 asymmetric GU != DN!)
     void pack_one_expert_tp4(const uint8_t *w1_ptr, uint32_t t1, const uint8_t *w3_ptr, uint32_t t3,
                              const uint8_t *w2_ptr, uint32_t t2, uint32_t fmt, bool gsq_opt,
                              std::array<std::vector<uint8_t>, kChips> &gu_c,
-                             std::array<std::vector<uint8_t>, kChips> &dn_c) const {
+                             std::array<std::vector<uint8_t>, kChips> &dn_c,
+                             uint32_t dn_fmt_in = 0u) const {
         constexpr uint32_t kFfC = kMoeInter / kChips; // 576
+        const uint32_t eff_dn_fmt = (dn_fmt_in != 0u) ? dn_fmt_in : fmt;
+        const bool gsq_dn = gsq_opt && (eff_dn_fmt != BH_FMT_TQ1_75);
         const uint32_t s_gu = bh_strip_bytes(fmt, kDim);
-        const uint32_t s_dn = bh_strip_bytes(fmt, kFfC);
+        const uint32_t s_dn = bh_strip_bytes(eff_dn_fmt, kFfC);
         const size_t rb1 = ds41_ggml_row_bytes(t1, kDim);
         const size_t rb3 = ds41_ggml_row_bytes(t3, kDim);
         const size_t rb2 = ds41_ggml_row_bytes(t2, kMoeInter);
@@ -2195,7 +3308,7 @@ private:
                 }
             }
             for (uint32_t c = 0; c < kChips; ++c) {
-                auto sp = pack_strip_fmt(d16[c].data(), kFfC, fmt, gsq_opt, &tp4_.iq3_codebook());
+                auto sp = pack_strip_fmt(d16[c].data(), kFfC, eff_dn_fmt, gsq_dn, &tp4_.iq3_codebook());
                 std::memcpy(dn_c[c].data() + size_t(s) * s_dn, sp.data(), s_dn);
             }
         }
@@ -2304,12 +3417,14 @@ private:
         const uint32_t n_ds_exp = dspark_enabled_ ? (kDsparkBlocks * kDsparkExperts) : 0u;
         const uint32_t total_exp = n_main_exp + n_ds_exp;
 
-        uint32_t hot_fmt = BH_FMT_BFP2, cold_fmt = BH_FMT_TQ1_75;
+        uint32_t hot_fmt = BH_FMT_BFP2, hot_dn_fmt = BH_FMT_BFP2;
+        uint32_t cold_fmt = BH_FMT_TQ1_75, cold_dn_fmt = BH_FMT_TQ1_75;
         switch (opt_.expert_mode) {
-            case ExpertMode::Hybrid:      hot_fmt = BH_FMT_BFP2; cold_fmt = BH_FMT_TQ1_75; break;
-            case ExpertMode::Bfp4Tq1:     hot_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_TQ1_75; break;
-            case ExpertMode::Bfp4Offload: hot_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_BFP2;   break;
-            case ExpertMode::Iq3Offload:  hot_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_IQ3;    break;
+            case ExpertMode::Hybrid:      hot_fmt = BH_FMT_BFP2; hot_dn_fmt = BH_FMT_BFP2; cold_fmt = BH_FMT_TQ1_75; cold_dn_fmt = BH_FMT_TQ1_75; break;
+            case ExpertMode::RcoAsym:     hot_fmt = BH_FMT_BFP2; hot_dn_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_TQ1_75; cold_dn_fmt = BH_FMT_TQ1_75; break;
+            case ExpertMode::Bfp4Tq1:     hot_fmt = BH_FMT_BFP4; hot_dn_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_TQ1_75; cold_dn_fmt = BH_FMT_TQ1_75; break;
+            case ExpertMode::Bfp4Offload: hot_fmt = BH_FMT_BFP4; hot_dn_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_BFP2;   cold_dn_fmt = BH_FMT_BFP2;   break;
+            case ExpertMode::Iq3Offload:  hot_fmt = BH_FMT_BFP4; hot_dn_fmt = BH_FMT_BFP4; cold_fmt = BH_FMT_IQ3;    cold_dn_fmt = BH_FMT_IQ3;    break;
         }
 
         const std::string cdir = opt_.cache_dir.empty() ? "" : (opt_.cache_dir + "/" + cache_key());
@@ -2484,7 +3599,8 @@ private:
 
         // 4. Initialize 2-tier GDDR6 expert pools + assign HOT / COLD / CPU-Offload tiers by Zipf heat
         uint32_t n_hot = 0, n_cold = 0;
-        tp4_.init_expert_pools(total_exp, kMoeInter / kChips, kDim, hot_fmt, cold_fmt, opt_.vram_budget_pct, n_hot, n_cold);
+        tp4_.init_expert_pools(total_exp, kMoeInter / kChips, kDim, hot_fmt, cold_fmt, opt_.vram_budget_pct,
+                               n_hot, n_cold, false, hot_dn_fmt, cold_dn_fmt);
 
         exp_hits_.assign(total_exp, 0ull);
         lfu_tracker_ = LfuExpertTracker(total_exp, 0.93f, 32u);
@@ -2502,9 +3618,9 @@ private:
 
         // 5. Stream-pack (or warm-reload) all resident experts in batches of 32 for fast parallel packing + low RAM
         const size_t hot_gu_b  = 72u * bh_strip_bytes(hot_fmt, kDim);
-        const size_t hot_dn_b  = 320u * bh_strip_bytes(hot_fmt, kMoeInter / kChips);
+        const size_t hot_dn_b  = 320u * bh_strip_bytes(hot_dn_fmt, kMoeInter / kChips);
         const size_t cold_gu_b = 72u * bh_strip_bytes(cold_fmt, kDim);
-        const size_t cold_dn_b = 320u * bh_strip_bytes(cold_fmt, kMoeInter / kChips);
+        const size_t cold_dn_b = 320u * bh_strip_bytes(cold_dn_fmt, kMoeInter / kChips);
 
         const uint32_t n_res = n_hot + n_cold;
         const auto t_exp0 = std::chrono::steady_clock::now();
@@ -2584,7 +3700,8 @@ private:
                     }
                     // Apply Lloyd GSQ-opt on BFP2_b/BFP4_b HOT slots (+0.5..1.2 dB), O(1) analytical Lloyd on TQ1_75 COLD (4x faster pack!)
                     const bool use_gsq = opt_.gsq_opt_exp && (fmt != BH_FMT_TQ1_75);
-                    pack_one_expert_tp4(w1, t1, w3, t3, w2, t2, fmt, use_gsq, batch[bi].gu, batch[bi].dn);
+                    const uint32_t dn_f = is_hot ? hot_dn_fmt : cold_dn_fmt;
+                    pack_one_expert_tp4(w1, t1, w3, t3, w2, t2, fmt, use_gsq, batch[bi].gu, batch[bi].dn, dn_f);
                 }
                 // Upload batch to all 4 chips + write NVMe cache in parallel!
                 tp4_.pool().run([&](uint32_t c) {
@@ -2702,6 +3819,37 @@ private:
         }
     }
 
+    std::atomic<bool> engram_warm_done_{false};
+    std::atomic<bool> stop_engram_warm_{false};
+    std::thread engram_warm_thread_;
+
+    void start_async_engram_warm() {
+        const GgufTensor *comb = find_engram_tensor("per_layer_token_embd.weight");
+        if (!comb || !comb->data) { engram_warm_done_.store(true); return; }
+        stop_engram_warm_.store(false);
+        engram_warm_thread_ = std::thread([this, comb]() {
+            size_t total_rows = 1;
+            for (size_t i = 1; i < comb->shape.size(); ++i) total_rows *= size_t(comb->shape[i]);
+            const size_t nbytes = total_rows * ds41_ggml_row_bytes(comb->type, kEngramDim);
+            const auto tw0 = std::chrono::steady_clock::now();
+            const auto *base = reinterpret_cast<const uint8_t *>(comb->data);
+            uint64_t sink = 0;
+            constexpr size_t kStep = 16ull << 20;
+            for (size_t off = 0; off < nbytes && !stop_engram_warm_.load(std::memory_order_relaxed); off += kStep) {
+                const size_t end = std::min(nbytes, off + kStep);
+                for (size_t p = off; p < end; p += 4096u) sink ^= base[p];
+            }
+            volatile uint64_t keep = sink;
+            (void)keep;
+            if (!stop_engram_warm_.load(std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[moduqb2] Background-warmed Engram (%.1f GiB) into Host DDR5 in %.1f s\n",
+                             double(nbytes) / (1024.0 * 1024.0 * 1024.0),
+                             std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count());
+            }
+            engram_warm_done_.store(true, std::memory_order_release);
+        });
+    }
+
     // Pre-fault token_embd.weight (~455 MiB) so main trunk + DSpark anchor lookup never hits NVMe page faults!
     void warm_embd_ram() {
         if (!embd_ || !embd_->data) return;
@@ -2751,6 +3899,7 @@ private:
         ik_.resize(L);
         ckv_fp4_.resize(L);
         ik_fp4p_.resize(L);
+        tasq_idx_.resize(L);
         ckv_len_.assign(L, 0u);
         ik_len_.assign(L, 0u);
         cmp_state_.resize(L);
@@ -2760,6 +3909,9 @@ private:
             win_ring_[l].fill(0u);
             cmp_state_[l].fill(0.0f);
             if (is_kv_src_[l]) ensure_ckv_cap(l, 4096u);
+            if (opt_.tasq_idx && opt_.kv_fp4 && is_kv_src_[l] && is_ix_src_[l]) {
+                tasq_idx_[l] = std::make_unique<TasqLive128Indexer>();
+            }
         }
         for (uint32_t b = 0; b < kDsparkBlocks; ++b) dspark_ring_[b].fill(0u);
     }
@@ -2948,6 +4100,7 @@ private:
     std::vector<std::vector<uint16_t>> ring_bak_;
     std::vector<std::vector<uint16_t>> ckv_, ik_;
     std::vector<std::vector<uint8_t>> ckv_fp4_, ik_fp4p_;
+    std::vector<std::unique_ptr<TasqLive128Indexer>> tasq_idx_;
     std::vector<uint32_t> ckv_len_, ik_len_;
     std::vector<std::array<float, 4u * kHeadDim>> cmp_state_, cmp_bak_init_;
     std::vector<std::vector<std::array<float, 4u * kHeadDim>>> cmp_snap_;
@@ -2958,6 +4111,62 @@ private:
     LfuExpertTracker lfu_tracker_;
     StreamPlanner stream_planner_;
     ThermalPacer thermal_pacer_;
+
+    // Multi-sequence continuous batching slot pool (B = 1..16 independent KV caches)
+    struct MultiSeqSlot {
+        bool active = false;
+        uint32_t seq_len = 0u;
+        std::vector<int32_t> tokens;
+        std::vector<std::array<uint16_t, kWindow * kHeadDim>> win_ring;
+        std::vector<std::array<float, 4u * kHeadDim>> cmp_state;
+        std::vector<std::vector<uint8_t>> ckv_fp4, ik_fp4p;
+        std::vector<std::unique_ptr<TasqLive128Indexer>> tasq_idx;
+        std::vector<std::vector<uint16_t>> ckv, ik;
+        std::vector<uint32_t> ckv_len, ik_len;
+        std::vector<std::array<uint16_t, kWindow * kHeadDim>> dspark_ring;
+        uint32_t dspark_seeded_len = 0u;
+        std::vector<std::vector<uint16_t>> ring_bak;
+        std::vector<std::array<float, 4u * kHeadDim>> cmp_bak_init;
+        std::vector<std::vector<std::array<float, 4u * kHeadDim>>> cmp_snap;
+    };
+    std::array<MultiSeqSlot, kMaxBatchSlots> slots_{};
+
+    void ensure_slot_ckv_cap(MultiSeqSlot &s, uint32_t l, uint32_t need_rows) {
+        if (opt_.kv_fp4) {
+            const uint32_t cur = uint32_t(s.ckv_fp4[l].size() / kKvFp4RowBytes);
+            if (cur >= need_rows) return;
+            uint32_t nxt = std::max(cur * 2u, 4096u);
+            while (nxt < need_rows) nxt *= 2u;
+            s.ckv_fp4[l].resize(size_t(nxt) * kKvFp4RowBytes, 0u);
+            if (is_ix_src_[l]) s.ik_fp4p[l].resize(size_t(nxt) * kKvFp4pRowBytes, 0u);
+        } else {
+            const uint32_t cur = uint32_t(s.ckv[l].size() / kHeadDim);
+            if (cur >= need_rows) return;
+            uint32_t nxt = std::max(cur * 2u, 4096u);
+            while (nxt < need_rows) nxt *= 2u;
+            s.ckv[l].resize(size_t(nxt) * kHeadDim, 0u);
+            if (is_ix_src_[l]) s.ik[l].resize(size_t(nxt) * kIdxDim, 0u);
+        }
+    }
+
+    void swap_slot_with_active(MultiSeqSlot &s) {
+        std::swap(win_ring_, s.win_ring);
+        std::swap(cmp_state_, s.cmp_state);
+        std::swap(ckv_fp4_, s.ckv_fp4);
+        std::swap(ik_fp4p_, s.ik_fp4p);
+        std::swap(tasq_idx_, s.tasq_idx);
+        std::swap(ckv_, s.ckv);
+        std::swap(ik_, s.ik);
+        std::swap(ckv_len_, s.ckv_len);
+        std::swap(ik_len_, s.ik_len);
+        std::swap(active_tokens_, s.tokens);
+        std::swap(seq_len_, s.seq_len);
+        if (s.dspark_ring.size() == kDsparkBlocks) {
+            for (uint32_t b = 0u; b < kDsparkBlocks; ++b) std::swap(dspark_ring_[b], s.dspark_ring[b]);
+        }
+        std::swap(dspark_seeded_len_, s.dspark_seeded_len);
+        ++kv_epoch_;
+    }
 };
 
 } // namespace moduqb2

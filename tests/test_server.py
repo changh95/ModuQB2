@@ -214,6 +214,44 @@ def main() -> int:
         asse = raw.decode("utf-8")
         assert rc == 200 and "event: message_start" in asse and "event: content_block_delta" in asse and "event: message_stop" in asse
 
+        # 9b. OpenAI stop string + JSON mode + tool-call parser verification
+        rc, raw = _req(
+            f"{base}/v1/chat/completions",
+            method="POST",
+            headers={"Authorization": "Bearer test-key"},
+            body={
+                "model": "ModuQB2-Test",
+                "messages": [{"role": "user", "content": "Hello!"}],
+                "stop": ["world"],
+                "response_format": {"type": "json_object"},
+            },
+        )
+        jstop = json.loads(raw)
+        assert rc == 200 and jstop["choices"][0]["message"]["content"] == "Hello "
+        assert jstop["choices"][0]["finish_reason"] == "stop"
+
+        rc, raw = _req(
+            f"{base}/v1/messages",
+            method="POST",
+            headers={"x-api-key": "test-key"},
+            body={
+                "model": "ModuQB2-Test",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Hello!"}],
+                "stop_sequences": ["world"],
+            },
+        )
+        jastop = json.loads(raw)
+        assert rc == 200 and jastop["content"][0]["text"] == "Hello "
+        assert jastop["stop_reason"] == "stop_sequence" and jastop["stop_sequence"] == "world"
+
+        # Tool-call parser (fenced JSON + DeepSeek DSML)
+        from moduqb2_server import _parse_tool_calls  # noqa: E402
+        c1, tc1 = _parse_tool_calls('Checking...\n```tool_call\n{"name":"get_weather","arguments":{"city":"Seoul"}}\n```')
+        assert c1 == "Checking..." and len(tc1) == 1 and tc1[0]["name"] == "get_weather" and tc1[0]["arguments"] == {"city": "Seoul"}
+        c2, tc2 = _parse_tool_calls('<｜DSML｜function_calls><｜DSML｜invoke name="calc"><｜DSML｜parameter name="x">42</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>')
+        assert c2 == "" and len(tc2) == 1 and tc2[0]["name"] == "calc" and tc2[0]["arguments"] == {"x": 42}
+
         # 10. Multi-tenant B=16 concurrent soak (32 mixed OpenAI + Anthropic SSE/sync requests)
         def _soak_one(idx: int) -> bool:
             if idx % 2 == 0:
