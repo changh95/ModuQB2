@@ -40,6 +40,18 @@ Measured on `4× Blackhole P300c` (`16` active `ERISC1` cores discovered dynamic
 | **GDDR6 `RS_STRIPED8` Reduce-Scatter** | `4 MiB/shard` | `205.3 us` | **`61.30 GB/s`** | Bit-exact across `4×3×8` channels |
 | **`16× SiFive X280` RVV 1.0 Firmware + Gate 0** | `x280_fw.elf` (`9,096 B`) | `Q2Queue` `119.6 Mops/s` | `14/14` `vrgather.vv` **`LMUL=1`** | `L2CPU_ENABLE` ON→OFF toggle PASS |
 
+### Verified M4 Multi-Model Looped Canary (`Inkling-2-Mini` 48-Visit) & Advanced `kv-engine` (`OptR` / `LoopVQ`)
+
+Measured on **Wave 4A `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`** (`26.4B`, `704` tensors, `24L → 48` looped visits `12L×3`, `3,072/3,072` `BFP4_b` experts + `BFP8_b` dense 100% GDDR6-resident, `15.8 s` pack+upload on `4× Blackhole P300c`, `1,350 MHz`, peak ASIC **`43.8 °C`**, `0` thermal trips):
+
+| M4 Benchmark | Batch / Context | Latency | Throughput / Speedup | Quality / Parity |
+| :--- | :---: | :---: | :---: | :--- |
+| **Wave 4A `Inkling-2-Mini` 48-Visit Looped (`T=1`)** | `T = 1` (`48` visits) | **`6.70 ms`** | **`149.2 tok/s`** | `100%` GDDR6 (`BFP8+BFP4`), `top1` consistent |
+| **Wave 4A `Inkling-2-Mini` 48-Visit Looped (`T=4 / T=6`)** | `T = 4 / 6` | **`14.59 / 18.76 ms`** | **`274.2 / 319.8 tok/s`** | `bh_dense=3.72, bh_moe=12.80, bh_head=0.52 ms` |
+| **`OptR-INT2` (`2.25 BPE`) vs `OptR-BFP2_b` vs BF16** | `L=16K, 32H, d=128` | **`216.5 us`** *(vs `2611 us`)* | **`12.06×`** vs BF16 *(vs `5.80×` `BFP2_b`)* | **`10.12 dB`** SQNR (`+4.70 dB`), `best_held` `24/24` (`100%`) |
+| **`LoopVQ` (`T_c=2/3`, `0.50 BPE`, `32×` / `64×`)** | `L=16K, 32H` No-RoPE | **`294.9 us`** Hist `P·V` | **`8.69×`** vs BF16 `P·V` | STE-free KL **`5.63×`↓** / MSE **`716×`↓**, err `3.28e-7` |
+| **`SharedCosSinRoPE` Multi-Request Batch** | `B=8, H=64, d=128` | **`1.35 / 1.96 us`** | **`1.88–2.20×`** unshared / **`100–141×`** trig | `0 ULP` bit-exact (`memcmp == 0`) |
+
 ### Verified M2 Long-Context Prefill, NIAH & 3-Tier `*.pfx` Prefix Reuse (`4× Blackhole P300c`)
 
 Measured on `DeepSeek-V4.1-Flash-1214` (`IQ2_XXS` hybrid, `tier1b`, `kKvFp4 288 B/r` + `kKvFp4p 80 B/r`, `M9c WO_CHAIN`, `M10c` 4-chip `BFP8_K` Indexer, bit-exact YOCO `kv_only=1`, `--prefill-chunk 2048`, `0` thermal trips, peak ASIC **`58.67 °C`**):

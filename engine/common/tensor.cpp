@@ -139,6 +139,7 @@ size_t tensor_row_bytes(const GgufTensor &tensor) {
         {28, 1, 8},     // F64
         {29, 256, 56},  // IQ1_M
         {30, 1, 2},     // BF16
+        {42, 64, 18},   // Q2_0 (64 elems: 2 B fp16 scale + 16 B 2-bit quants)
     };
     for (const Block &block : blocks) {
         if (block.type == tensor.type) {

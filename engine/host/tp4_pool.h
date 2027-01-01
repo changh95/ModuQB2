@@ -648,8 +648,8 @@ public:
     // `entries` MUST already be format-sorted: HOT -> COLD -> Shared!
     template <typename OffloadFn>
     void exec_moe_layer_tp4(const uint16_t *x_bf16, uint32_t T, const BhMoeExpertEntry *entries, uint32_t num_entries,
-                            float *y_f32_out, float swiglu_lim, OffloadFn &&cpu_offload_fn) {
-        const size_t need = size_t(T) * kDim;
+                            float *y_f32_out, float swiglu_lim, OffloadFn &&cpu_offload_fn, uint32_t dim = kDim) {
+        const size_t need = size_t(T) * dim;
         for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
 
         const bool has_bh = (num_entries > 0u);
@@ -659,7 +659,7 @@ public:
                 std::thread bh_launcher([&]() {
                     try {
                         pool_.run([&](uint32_t c) {
-                            devs_[c]->exec_moe_layer_bf16(x_bf16, T, kDim, entries, num_entries, sc_out_[c].data(), kDim, swiglu_lim);
+                            devs_[c]->exec_moe_layer_bf16(x_bf16, T, dim, entries, num_entries, sc_out_[c].data(), dim, swiglu_lim);
                         });
                     } catch (...) {
                         bh_err = std::current_exception();
@@ -670,7 +670,7 @@ public:
                 if (bh_err) std::rethrow_exception(bh_err);
             } else {
                 pool_.run([&](uint32_t c) {
-                    devs_[c]->exec_moe_layer_bf16(x_bf16, T, kDim, entries, num_entries, sc_out_[c].data(), kDim, swiglu_lim);
+                    devs_[c]->exec_moe_layer_bf16(x_bf16, T, dim, entries, num_entries, sc_out_[c].data(), dim, swiglu_lim);
                 });
             }
             allreduce4_bf16_to_f32_avx512(sc_out_[0].data(), sc_out_[1].data(), sc_out_[2].data(), sc_out_[3].data(),

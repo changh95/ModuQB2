@@ -47,7 +47,7 @@ DEPS := $(RUNTIME_OBJS:.o=.d) $(ENGINE_OBJS:.o=.d)
 
 .PHONY: all firmware bench test clean
 
-all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane
+all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv
 
 build:
 	mkdir -p $@
@@ -107,6 +107,18 @@ build/test-spec-engine: tests/test_spec_engine.cpp engine/spec/spec_api.h engine
 build/test-x280-plane: tests/test_x280_plane.cpp runtime/x280/x280_abi.h runtime/x280/x280_mailbox.h runtime/x280/x280_plane.h | build
 	$(CXX) $(CXXFLAGS) -Iruntime/x280 -o $@ tests/test_x280_plane.cpp $(LDFLAGS)
 
+# Device-free M4 LoopGraph IR & all 9 roster model specs unit test
+build/test-loop-graph: tests/test_loop_graph.cpp engine/models/model_spec.h engine/models/roster_specs.h engine/models/loop_graph.h engine/kv/kv_arena.h build/obj/json.o | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_loop_graph.cpp build/obj/json.o $(LDFLAGS)
+
+# Device-free M4 OptR INT2 & LoopVQ compressed KV engine unit test & AVX-512 bake-off
+build/test-m4-kv: tests/test_m4_kv.cpp engine/kv/optr_kv.h engine/kv/loop_vq.h engine/kv/kv_fp4.h engine/host/cpu_simd.h | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_m4_kv.cpp $(LDFLAGS)
+
+# Wave 4A Inkling-2-Mini (26.4B, 24L->48 visits 12L x 3 Looped) 4-chip Blackhole silicon runner
+build/bench-inkling2-silicon: tests/bench_inkling2_silicon.cpp engine/models/inkling2_adapter.h engine/models/loop_graph.h engine/models/roster_specs.h engine/kv/loop_vq.h $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(FW_INC) | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/bench_inkling2_silicon.cpp $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(LDFLAGS)
+
 firmware:
 	$(MAKE) -C $(RUNTIME_DIR) all check
 	$(MAKE) -C runtime/x280 all check
@@ -114,7 +126,7 @@ firmware:
 bench:
 	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon build/bench-erisc-ring
 
-test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane
+test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv
 	$(MAKE) -C $(RUNTIME_DIR) test
 	$(MAKE) -C runtime/x280 all check
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
@@ -122,6 +134,8 @@ test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/tes
 	./build/test-tier-manager
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-spec-engine
 	./build/test-x280-plane
+	./build/test-loop-graph
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-m4-kv
 	python3 tests/test_server.py
 
 clean:
