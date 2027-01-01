@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+# ModuQB2 top-level build: 4x Blackhole P300c + Zen 5 AVX-512 hybrid inference engine.
+
+CXX ?= g++
+
+RUNTIME_DIR := runtime/blackhole
+FW_INC      := $(RUNTIME_DIR)/build/brisc_bh_gsq.inc
+FW_SRCS     := $(RUNTIME_DIR)/src/bh_gsq_entry.S \
+               $(RUNTIME_DIR)/src/brisc_bh_gsq.cpp \
+               $(RUNTIME_DIR)/src/bh_gsq.ld \
+               $(RUNTIME_DIR)/src/bh_gsq_abi.h \
+               $(RUNTIME_DIR)/src/bh_gsq_kernels.sfpu \
+               $(RUNTIME_DIR)/tools/sfpu.py
+
+RUNTIME_CXXFLAGS := -O3 -std=gnu++20 -march=x86-64-v4 -ffp-contract=off \
+                    -I$(RUNTIME_DIR)/src -I$(RUNTIME_DIR)/build
+
+CXXFLAGS := -O3 -std=gnu++20 -march=native -fopenmp \
+            -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+            -Iengine -Iengine/common -Iengine/host -Iengine/quant -Iengine/kv -Iengine/spec -Iengine/models \
+            -I$(RUNTIME_DIR)/src -I$(RUNTIME_DIR)/build \
+            -isystem third_party/ggml/include -isystem third_party/ggml/src
+
+LDFLAGS := -lpthread -lm
+
+GGML_CPU_LIB  := build/ggml/src/libggml-cpu.a
+GGML_BASE_LIB := build/ggml/src/libggml-base.a
+GGML_LIBS     := $(GGML_CPU_LIB) $(GGML_BASE_LIB)
+
+RUNTIME_OBJS := build/bh_gsq_device.o build/bh_gsq_quant.o
+
+COMMON_SRCS := engine/common/gguf.cpp \
+               engine/common/tensor.cpp \
+               engine/common/unicode.cpp \
+               engine/common/sampling.cpp \
+               engine/common/json.cpp
+
+HOST_SRCS := engine/host/cpu_lane.cpp \
+             engine/host/iq_tables.cpp
+
+COMMON_OBJS := $(patsubst engine/common/%.cpp,build/obj/%.o,$(COMMON_SRCS))
+HOST_OBJS   := $(patsubst engine/host/%.cpp,build/obj/%.o,$(HOST_SRCS))
+ENGINE_OBJS := $(COMMON_OBJS) $(HOST_OBJS)
+ENGINE_HDRS := $(wildcard engine/*.h engine/*/*.h)
+
+DEPS := $(RUNTIME_OBJS:.o=.d) $(ENGINE_OBJS:.o=.d)
+
+.PHONY: all firmware bench test clean
+
+all: build/moduqb2 build/test-cpu-simd
+
+build:
+	mkdir -p $@
+
+build/obj:
+	mkdir -p $@
+
+# CPU-only ggml static libraries (single configure/build, parallel-safe under make -j)
+$(GGML_CPU_LIB): third_party/ggml/CMakeLists.txt
+	cmake -S third_party/ggml -B build/ggml $(if $(shell command -v ninja 2>/dev/null),-G Ninja,) \
+	  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=ON \
+	  -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+	cmake --build build/ggml --target ggml-cpu ggml-base -j $$(nproc)
+
+$(GGML_BASE_LIB): $(GGML_CPU_LIB)
+	@test -f $@ || cmake --build build/ggml --target ggml-base -j $$(nproc)
+
+# Blackhole BRISC firmware binary header
+$(FW_INC): $(FW_SRCS)
+	$(MAKE) -C $(RUNTIME_DIR) build/brisc_bh_gsq.inc
+
+# Blackhole host runtime objects
+build/bh_gsq_device.o: $(RUNTIME_DIR)/src/bh_gsq_device.cpp $(FW_INC) | build
+	$(CXX) $(RUNTIME_CXXFLAGS) -MMD -MP -c -o $@ $<
+
+build/bh_gsq_quant.o: $(RUNTIME_DIR)/src/bh_gsq_quant.cpp | build
+	$(CXX) $(RUNTIME_CXXFLAGS) -MMD -MP -c -o $@ $<
+
+# Engine common & host objects
+build/obj/%.o: engine/common/%.cpp | build/obj
+	$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+
+build/obj/%.o: engine/host/%.cpp | build/obj
+	$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+
+# ModuQB2 hybrid TP=4 inference engine binary
+build/moduqb2: engine/main.cpp $(ENGINE_HDRS) $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(FW_INC) | build
+	$(CXX) $(CXXFLAGS) -o $@ engine/main.cpp $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(LDFLAGS)
+
+# Device-free Zen 5 AVX-512 SIMD unit test & microbenchmark
+build/test-cpu-simd: tests/test_cpu_simd.cpp engine/host/cpu_simd.h | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_cpu_simd.cpp $(LDFLAGS)
+
+firmware:
+	$(MAKE) -C $(RUNTIME_DIR) all check
+
+bench:
+	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon
+
+test: build/test-cpu-simd
+	$(MAKE) -C $(RUNTIME_DIR) test
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
+
+clean:
+	rm -rf build && $(MAKE) -C $(RUNTIME_DIR) clean
+
+-include $(DEPS)

@@ -1,214 +1,112 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="apps/host/public/brand/strata-lockup-dark.svg">
-    <img src="apps/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+# ModuQB2
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+**QB2 for everyone - ModuQB2**
 
-<p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
-</p>
+Modular 5-tier heterogeneous Mixture-of-Experts (MoE) inference framework purpose-built for Tenstorrent QuietBox 2.
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+ModuQB2 orchestrates the entire QuietBox 2 workstation as a single unified compute fabric:
 
-<p align="center"><sub><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.de.md">Deutsch</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a> · <a href="README.pt-BR.md">Português</a> · <a href="README.pl.md">Polski</a></sub></p>
+- **Tier 0**: `2× P300c = 4× Blackhole ASICs` (`480` Tensix tiles, `127.5 GiB` GDDR6, `400G ERISC1` 2-link bidirectional ring)
+- **Tier 1**: `16×` on-die **SiFive X280 RVV 1.0** cores (`4×` per ASIC) for routing, SSM recurrence, sampling, and async KV flush
+- **Tier 2**: **AMD Ryzen 7 9700X** (Zen 5 AVX-512/VNNI) for Stage-1 compressed KV scanning, Engram lookup, cold experts, and speculative tree orchestration
+- **Tier 3**: `249 GiB` **Host DDR5** for warm/cold experts, Engram tables, and compressed 1M+ KV arenas
+- **Tier 4**: `3.6 TB` **NVMe SSD** for persistent TP=4 weight caches, `io_uring` cold expert swap, and position-independent `*.pfx` KV prefix caches
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the complete L1/DMA/ERISC ABI and dataflow blueprint, and **[docs/ROADMAP.md](docs/ROADMAP.md)** for the M1–M6 engineering roadmap and research-backed `kv-engine` (`OptR`, `TaSQ`, `LoopVQ`).
 
-## Models
+---
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+## Verified QuietBox 2 4-Chip Silicon Baseline
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+Measured on **DeepSeek-V4.1-Flash-1214 (748.5B, 40L, 384E top-6 + 1 shared)** running **100% GDDR6 hybrid experts** (`2,897 BFP2_b` + `12,847 BH-TQ1_75`) with **DSpark-3 MXFP4** speculative decoding on `4× Blackhole P300c` (`1,350 MHz` `tt_aiclk`, `0` thermal trips):
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+| Quantization Pack & Mode | Warm Reload | `CORE7` Pass | `CORE7` Decode (`avg / peak`) | `CODE2` Verify-Only | `GSM8K-10` Accuracy | `GSM8K-10` Decode (`avg / peak`) | Peak ASIC Temp |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`IQ1_M` hybrid** | `40.4 s` | **7 / 7** | **`94.19 / 132.18 tok/s`** | `141.4 tok/s` | **8 / 10** | **`97.28 / 118.80 tok/s`** | `51.6 °C` |
+| **`IQ2_XXS` hybrid `--gsq-opt`** | `25.3 s` | **7 / 7** | **`80.57 / 121.80 tok/s`** | **`148.5 tok/s`** *(DSpark acc `87.7%`)* | **6 / 10** strict-384 *(9/10 solved in CoT)* | **`93.23 / 115.71 tok/s`** | `58.7 °C` |
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+---
 
-</details>
+## Target Model Roster (8 + 1 Flash & Looped MoE Families)
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+Full specifications and milestone assignments live in **[docs/ROADMAP.md](docs/ROADMAP.md#4-target-model-roster-8--1-flash--looped-moe-families)**.
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+| Model Family | Role | Key Architectural Features |
+| :--- | :--- | :--- |
+| **DeepSeek-V4.1-Flash-1214** | Flagship #1 | 748.5B, 40L, 384E top-6 + 1 shared, MLA (`K=V`) + Sparse Indexer, YOCO `L2/8/14/20`, mHC, 103 GiB Engram, DSpark-3 MXFP4 |
+| **GLM-5.4** | Flagship #2 | 744B/754B (MTP+Vision), `78L→106` visits (`28L×2` Looped, `loop_damp_gates`), 256E top-8 + 1 shared, MLA + DSA top-2048 + `IndexShare` + Pass-2 SWA, 1M ctx |
+| **Inkling-2-Mini** | Looped Canary | 26.4B (~20 GiB NVFP4+MXFP8), `24L→48` visits (`12L×3` Looped, `varloop`), No RoPE RelPos + 20 SWA / 4 Global + Short Conv `k=4` + rank-64 `messages` + Block `AttnRes`, 128E top-8 SITU |
+| **Mistral 5 Flash (`NemoChonk`)** | High-Speed Hybrid | 95B+ Hybrid Mamba-2/SSM + GQA + MoE (`Tier 1b BFP8/BFP4` + `Along-K`, target `300+` B=1 / `1,500+` B=8 tok/s) |
+| **K-EXAONE 2.0** | Hybrid GQA MoE | Hybrid SWA + Full GQA + fine-grained MoE |
+| **Ling 3.3 Flash** | Ultra-Sparse Flash | High-sparsity Flash MoE + MTP + MLA/GQA |
+| **Hy4 Flash** | Linear+Full Hybrid | Hybrid Linear / Full Attention + MoE |
+| **Motif-3** | Hybrid MoE | MoE / Hybrid Attention |
+| **Qwen3.8-Flash-Next** *(Optional)* | Unified Adapter | GDN + QSA + PLE + MTP-4 |
 
-[Model guide and compatibility](docs/QWEN36.md).
+---
 
-</details>
+## Quickstart
 
-<details>
-<summary><img src="docs/media/models/deepseek.svg" width="22" alt="" align="middle"> &nbsp;<b>DeepSeekV4.1-Flash-1017</b></summary>
-
-In the **desktop app** and the **Terminal**. What does not fit in memory is read from your SSD, so it needs a lot of free
-disk space.
-
-| Set (ISTA-DAS) | Download | Free disk needed |
-| --- | ---: | ---: |
-| 1.75 bpw | 239 GB | about 245 GB |
-| 2.00 bpw | 257 GB | about 265 GB |
-| 2.25 bpw | 274 GB | about 280 GB |
-| ISTA-DAS Coder (half of the experts removed) | 191 GB | about 197 GB |
-
-Runs on NVIDIA RTX 30, 40 and 50 series (Windows and Linux), AMD Radeon AI PRO R9700 (Linux), AMD Ryzen AI Max — Strix Halo
-(Windows), and Apple Silicon Macs with 64 GB or more ([Mac](docs/DEEPSEEK_MAC.md)). Setup downloads the files and the DeepSeek engine, then starts the model.
+### 1. Build & Run Host Tests
 
 ```sh
-strata launch --family deepseek41 --model ist-das-2.00bpw --plan
+# Build the ModuQB2 engine and bare-metal Blackhole firmware
+make
+
+# Run host unit tests (SIMD, quantization, ABI checks — no hardware needed)
+make test
 ```
 
-Measured with the 2.00 bpw set on Strata 0.2.5 (Strix Halo: 0.2.7). Output is the speed of the answer, prompt is how fast Strata reads your input.
+### 2. Run on QuietBox 2 with Thermal Guard & Evaluation Grader
 
-| Hardware | Output | Prompt |
-| --- | ---: | ---: |
-| RTX 5070 12 GB, 64 GB RAM | 4 to 6 tokens/s | about 110 tokens/s (4K) |
-| RTX 3060 12 GB, 46 GB RAM | 9 to 11 tokens/s | about 155 tokens/s (4K) |
-| 1x Radeon AI PRO R9700, 251 GB RAM | 21 to 25 tokens/s | 320 to 360 tokens/s (8K) |
-| 4x Radeon AI PRO R9700 | 74 to 77 tokens/s | 400 to 450 tokens/s (8K) |
-| Ryzen AI Max+ 395 (Strix Halo), 128 GB unified | 19 to 21 tokens/s (code), 11 (chat) | 87 tokens/s (4K), 125 tokens/s (8K) |
-
-[Memory, disk and details](docs/DEEPSEEK41.md) · [Release notes](https://github.com/Niko1221/Strata/releases)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.13-windows-x64-setup.exe` · `Strata-0.2.13-linux-x86_64.AppImage` · `Strata-0.2.13-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
+Always verify silicon temperature before a benchmark run and keep `tools/thermal_log.py` running beside every device process:
 
 ```sh
-curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+# Wait until all 4 Blackhole ASICs are cool (< 50 C)
+python3 tools/thermal_log.py wait-cool --below 50
+
+# Start sysfs-only thermal & clock guard (auto-aborts at 85 C)
+rm -f /tmp/moduqb2.stop
+python3 tools/thermal_log.py log \
+  --out /tmp/thermal.jsonl \
+  --interval 1 \
+  --abort-c 85 \
+  --stop-file /tmp/moduqb2.stop &
+THERM_PID=$!
+
+# Execute 4-chip inference on DeepSeek-V4.1-Flash-1214
+./build/moduqb2 \
+  --pack /path/to/ds41-gguf-dir \
+  --dspark /path/to/dspark3-mxfp4.gguf \
+  --cache-dir /path/to/nvme-tp4-cache \
+  --expert-mode hybrid \
+  --gsq-opt \
+  --prompts /path/to/eval17.jsonl \
+  --out /tmp/eval_out.jsonl \
+  --max-new 384
+
+# Stop thermal logger and print summary
+touch /tmp/moduqb2.stop
+wait "$THERM_PID"
+python3 tools/thermal_log.py summary /tmp/thermal.jsonl
+
+# Decode and grade CORE7 + GSM8K-10 accuracy and throughput
+python3 tools/grade_eval.py /tmp/eval_out.jsonl /path/to/eval17.jsonl
 ```
 
-**Windows PowerShell**
+---
 
-```powershell
-irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
+## QuietBox 2 Hardware Safety Guidelines
 
-On Windows, open a new terminal afterwards. Then:
+ModuQB2 programs Blackhole Tensix and ERISC cores directly on bare metal. Follow these operational rules strictly:
 
-```sh
-strata launch
-```
+1. **One device process at a time**: Never run multiple processes accessing `/dev/tenstorrent/*` simultaneously.
+2. **Mandatory `< 85 °C` thermal guard**: Always run silicon workloads alongside `tools/thermal_log.py log --abort-c 85` (reads sysfs only; never opens device nodes) and discard any speed run where `tt_therm_trip_count > 0`.
+3. **Never flash or hard-reset boards**: **NEVER** run `tt-flash` or `tt-smi -glx_reset*`.
+4. **Reset cleanly between firmware stacks**: Run `tt-smi -r` whenever switching between ModuQB2 bare-metal firmware and another Tenstorrent firmware stack.
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+---
 
-</details>
+## License
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
-
-<a id="build-from-source"></a>
-
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
-
-<a id="what-you-need"></a>
-
-## Hardware
-
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-| **Tenstorrent Blackhole · QuietBox 2 (4 chips) · experimental** | [Blackhole setup](docs/TT_BLACKHOLE.md) |
-
-<a id="using-it"></a>
-
-## Tools
-
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
-
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
-
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
-
-## Help
-
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](CONTRIBUTING.md)
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (one line per public supporter, newest last; copy a line and change the GitHub name in all four places) -->
-<a href="https://github.com/ryan4yin"><img src="https://github.com/ryan4yin.png?size=96" width="48" height="48" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://github.com/themactep.png?size=96" width="48" height="48" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://github.com/macintog.png?size=96" width="48" height="48" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://github.com/bisonbet.png?size=96" width="48" height="48" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://github.com/vizv.png?size=96" width="48" height="48" alt="vizv" title="vizv"></a>
-<a href="https://github.com/kod88vn"><img src="https://github.com/kod88vn.png?size=96" width="48" height="48" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/seoulworker"><img src="https://github.com/seoulworker.png?size=96" width="48" height="48" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jackyini"><img src="https://github.com/jackyini.png?size=96" width="48" height="48" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/router0mail"><img src="https://github.com/router0mail.png?size=96" width="48" height="48" alt="router0mail" title="router0mail"></a>
-<!-- supporters:end -->
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+ModuQB2 is licensed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) for full terms and [NOTICE](NOTICE) for third-party attributions (`tt-lab` / `bh-gsq-tp4` Apache-2.0 components and vendored CPU-only `ggml` MIT components).

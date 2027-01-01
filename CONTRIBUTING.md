@@ -1,122 +1,55 @@
-# Contributing to Strata
+# Contributing to ModuQB2
 
-**AI assistance is welcome. The contributor is responsible for understanding the change and supplying real evidence.**
+ModuQB2 is an Apache-2.0 open-source heterogeneous MoE inference framework built for Tenstorrent QuietBox 2. Contributions across bare-metal Blackhole firmware, X280 RVV kernels, Zen 5 AVX-512 host lanes, quantization, compressed KV engines, speculative decoding, model adapters, tooling, and documentation are welcome.
 
-These rules apply to issues, pull requests, benchmark reports, and the agents helping prepare them.
-You should be able to explain every changed line and answer review questions about it.
+## Workflow & Scope
 
-## Before starting
+- **Discuss large changes first**: Open an issue before starting major architectural refactors, ABI changes in `runtime/blackhole/src/bh_gsq_abi.h`, new weight formats, or changes to default engine settings.
+- **One problem per pull request**: Keep PRs focused, reviewable, and bisect-friendly.
+- **Preserve opt-in behavior**: New experimental kernels, quantization schemes, or KV compression modes should be opt-in behind an explicit flag until validated on silicon against the current baseline.
 
-1. Search [issues](https://github.com/Niko1221/Strata/issues) and
-   [pull requests](https://github.com/Niko1221/Strata/pulls), including closed discussions. Add new evidence to an
-   existing thread when it covers your problem.
-2. Read [AGENTS.md](AGENTS.md) and the documentation for the component you want to change.
-3. Get maintainer agreement on scope before substantial features, refactors, architecture changes, or changes to
-   defaults. Describe the user problem, proposed behavior, and tradeoffs in an issue first. Agreement on scope
-   does not guarantee a merge. Focused fixes and benchmark reports can go straight to a PR.
-4. Keep one problem per PR. Update that PR after feedback; do not open competing attempts for the same change.
+## Pull Request Conventions
 
-Do not resubmit a declined proposal under a different title or through another agent. If new evidence changes
-the situation, bring it to the original discussion and let a maintainer decide whether to reopen it.
+Prefix every issue and pull request title with its subsystem area:
 
-## Report a problem people can investigate
+- `[Runtime]` — Blackhole Tensix/ERISC firmware, X280 runtime, PCIe/DMA driver
+- `[Engine]` — Host execution lanes, `LoopGraph` IR, CLI, HTTP server
+- `[Quant]` — GSQ/RCO packers, quantization formats, calibration tools
+- `[KV]` — `kv-engine` arenas, `OptR`, `TaSQ`, `LoopVQ`, prefix cache
+- `[Spec]` — Speculative drafters, tree verification, lossless `T>0` sampling
+- `[Models]` — Model family adapters and graph definitions
+- `[Tools]` — Evaluation, thermal monitoring, profiling, and CI scripts
+- `[Docs]` — Architecture specs, roadmap updates, guides
 
-Use the matching [issue form](https://github.com/Niko1221/Strata/issues/new/choose). A bug report should include:
+Structure PR descriptions cleanly:
 
-- The smallest steps or command that reproduce the problem, and the expected and actual behavior.
-- Strata version or commit, OS, GPU and VRAM, and relevant model, quantization, and configuration.
-- The exact error and relevant logs, with credentials and private content removed.
-- Whether you reproduced it yourself. Label a finding based only on reading code or a scanner as
-  **unconfirmed static analysis**, and explain the suspected path without presenting it as an observed failure.
+1. **Problem & Result**: What changed and the measured impact.
+2. **Approach**: Key design choices and ABI or memory-layout implications.
+3. **Validation**: Separate what **passed**, **failed**, and **was not run** (e.g., host-only tests vs. 4-chip QB2 silicon runs).
+4. **Limits**: Known edge cases, hardware assumptions, or follow-up work.
 
-Do not invent reproduction steps, errors, affected hardware, or severity. If you cannot reproduce something,
-say what you inspected and what would verify the hypothesis. Feature requests should explain a concrete user
-need and the current workaround. Questions should say what you tried and where you got stuck.
+## Testing Requirements
 
-Example structure, with placeholders to replace with actual observations:
+Run host tests before submitting any change:
 
-```text
-Problem: <one observed behavior>
-Environment: <commit, OS, GPU/VRAM, model/quant, relevant settings>
-Reproduce: <exact command or short sequence>
-Expected: <documented or intended behavior>
-Actual: <observed behavior and exact error>
-Evidence: <sanitized log attachment>
-Reproduction status: <reproduced locally OR unconfirmed static analysis>
+```sh
+make
+make test
 ```
 
-## Titles
+When modifying `runtime/blackhole/` firmware or SFPU microcode:
 
-Every issue and pull request title starts with its area in square brackets, then a short description: `[Engine]`, `[GUI]`, `[TUI]`,
-`[Benchmark]`, `[Docs]` or `[Other]`. For example `[Engine] fix decode stop on long prompts` or `[GUI] keep the model list after a tab
-switch`. The issue forms ask for the area and a check on the title fails when the prefix is missing.
+- Rebuild firmware cleanly (`make -C runtime/blackhole`) and ensure all static checks pass (`check_tp.py`, `check_reads.py`, `check_stack.py`).
+- Verify `BH_STACK_CANARY_MAGIC` remains intact and no L1 layout region overlaps or clobbers the ARC scratch window `[0x10, 0x20)`.
+- Run silicon validation under `tools/thermal_log.py` with `< 85 °C` thermal protection and attach the summary output.
 
-## Prepare a focused pull request
+## Benchmark & Measurement Honesty
 
-Lead with the problem and resulting behavior. Explain why the approach is needed, the important limits, and
-any compatibility effects. Link the issue and scope agreement when applicable. A file-by-file narration or
-an AI-generated summary of the diff is not a substitute for this explanation.
+- **Never fabricate or extrapolate numbers**: Report only measurements you personally executed.
+- **Compare apples to apples**: Benchmark changes against a same-day run of `main` on the same machine, model pack, context length, flags, and thermal starting state.
+- **Report full context**: Include exact CLI flags, `tt_aiclk` MHz, peak ASIC temperature, thermal trip count (`0` required for valid speed runs), and quality/accuracy checks (`tools/grade_eval.py`).
+- **Label static analysis clearly**: If a finding or throughput estimate comes from reading code or cycle math without a silicon run, explicitly mark it as unconfirmed static analysis.
 
-- Keep unrelated formatting, cleanup, dependency changes, and speculative abstractions out of the PR.
-- Add documentation where it changes what a user or developer needs to know. Avoid repeated summaries,
-  speculative roadmaps, and generated documentation with no actionable information.
-- Preserve existing behavior outside the intended change. New features are opt-in; follow the default-path
-  and performance requirements in [AGENTS.md](AGENTS.md).
-- Read the complete diff, including generated files, before submitting. Remove debugging output, secrets,
-  private paths, and accidental files.
-- Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only
-  changes need link, example, and consistency checks; they do not require GPU builds.
+## Licensing & Attribution
 
-## Show the validation you actually performed
-
-List exact commands, the revision and environment tested, and observed outcomes. Keep **passed**, **failed**,
-and **not run** separate. Include relevant output or a log attachment. A command you suggest running is not
-evidence that it passed; a CI run on a different revision is not validation of the submitted code.
-
-Build every backend a code change touches, including CUDA, HIP, and SYCL where applicable, before requesting
-review. For changes that need hardware execution, report that execution separately from compilation. A mock,
-static check, or successful build does not establish hardware correctness. If you lack a required environment,
-keep the PR as a draft, identify the missing checks, and ask for targeted help in the same thread. Do not claim
-compatibility you have not tested.
-
-Performance claims need before/after runs on the same hardware and workload, with every changed setting
-identified. Preserve the individual runs, failures, and variability. Follow the
-[community measurement guide](docs/COMMUNITY_BENCHMARKS.md); standard submissions will use the
-[benchmark protocol](docs/BENCHMARK_PROTOCOL.md) once it is activated. One fast run does not justify changing a
-default or claiming a speedup for other machines.
-
-Example PR body; placeholders are not test results:
-
-```text
-Problem and result: <trigger; behavior before and after the change>
-Related discussion: <issue URL and scope agreement, when required>
-Approach: <why this fix; relevant compatibility effects>
-Validation:
-  Passed: <exact command, revision/environment, observed result, log>
-  Failed: <exact command and failure, or none observed>
-  Not run: <check, reason, and what remains unverified>
-Limits: <known limitations or remaining work>
-```
-
-## Rules for AI-assisted work
-
-Use agents to help investigate, implement, and explain work that you can review. Before submitting, verify
-their claims against the source, actual command output, or a cited primary reference.
-
-Never submit fabricated measurements, invented test results, fake logs, or copied claims you have not checked.
-Do not turn a repository scan into a batch of speculative issues or PRs. Consolidate related findings, establish
-their effect, and submit the useful evidence. Do not present an agent's confidence or another model's approval
-as validation. Keep review replies concise and address the requested change or evidence directly.
-
-Maintainers may request a smaller change, return a PR to draft, or close a submission that lacks evidence,
-duplicates existing work, or ignores agreed scope. A smaller, understandable contribution with honest limits
-is easier to review and maintain.
-
-## Share a benchmark
-
-A results-only PR should contain the human report, raw measurements, sanitized configuration, and supporting
-logs. Keep it separate from engine changes and include poor results and failed requests.
-
-The [current community benchmark guide](docs/COMMUNITY_BENCHMARKS.md) remains available for measurements made
-with today's tools. The [new protocol](docs/BENCHMARK_PROTOCOL.md) defines the draft standard and future approval
-workflow. Its draft status must remain visible: existing reports are not automatically standard or approved.
+All contributions are submitted under the **Apache License, Version 2.0** (see `LICENSE`). Add `// SPDX-License-Identifier: Apache-2.0` (or `# SPDX-License-Identifier: Apache-2.0`) to new source files and preserve all third-party attributions in `NOTICE`.
