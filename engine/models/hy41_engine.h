@@ -722,6 +722,15 @@ public:
             }
         }
 
+        // Release raw GGUF expert pages from OS page cache once 100% of experts live in GDDR6,
+        // preserving clean Host DDR5 headroom for the 118 GiB Engram table!
+        for (uint32_t l = n_dense_lead_; l < n_layers_; ++l) {
+            const LayerW &lw = layers_[l];
+            if (lw.t_g && lw.t_g->data) gguf_->drop_range(lw.t_g->data, size_t(kExperts) * kExpInter * ds41_ggml_row_bytes(lw.t_g->type, kMoeLatent));
+            if (lw.t_u && lw.t_u->data) gguf_->drop_range(lw.t_u->data, size_t(kExperts) * kExpInter * ds41_ggml_row_bytes(lw.t_u->type, kMoeLatent));
+            if (lw.t_d && lw.t_d->data) gguf_->drop_range(lw.t_d->data, size_t(kExperts) * kMoeLatent * ds41_ggml_row_bytes(lw.t_d->type, kExpInter));
+        }
+
         slot_open(0u);
         const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr,
