@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 SFPI_BIN ?= $(firstword $(wildcard \
-  $(abspath $(CURDIR)/../../../*/tt-lab-eval/sfpi-*/compiler/bin) \
   $(abspath $(CURDIR)/../../../*/sfpi-*/compiler/bin) \
-  $(HOME)/sfpi-7.76.0/compiler/bin \
+  $(HOME)/sfpi-*/compiler/bin \
   /opt/tenstorrent/sfpi/compiler/bin))
 RISCV_GXX := $(SFPI_BIN)/riscv-tt-elf-g++
 RISCV_OBJCOPY := $(SFPI_BIN)/riscv-tt-elf-objcopy

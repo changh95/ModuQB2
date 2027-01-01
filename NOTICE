@@ -11,8 +11,7 @@ Third-Party & Derived Component Attributions
 
 1. Bare-Metal Blackhole Firmware & Utilities (`runtime/blackhole/`)
    Contains bare-metal Tenstorrent Blackhole Tensix/ERISC firmware, hardware
-   abstractions, SFPU microcode utilities, and device support derived from
-   Tenstorrent's Apache-2.0 `tt-lab` and `bh-gsq-tp4` projects.
+   abstractions, SFPU microcode utilities, and device support.
    Copyright 2026 Tenstorrent USA, Inc.
    Licensed under the Apache License, Version 2.0.
 

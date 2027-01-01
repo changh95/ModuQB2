@@ -2,9 +2,8 @@
 # ModuQB2 On-Die SiFive X280 RV64GCV Co-Processor Firmware Build & Static Audit (M3.2)
 
 SFPI_BIN ?= $(firstword $(wildcard \
-  $(abspath $(CURDIR)/../../../*/tt-lab-eval/sfpi-*/compiler/bin) \
   $(abspath $(CURDIR)/../../../*/sfpi-*/compiler/bin) \
-  $(HOME)/sfpi-7.76.0/compiler/bin \
+  $(HOME)/sfpi-*/compiler/bin \
   /opt/tenstorrent/sfpi/compiler/bin))
 
 RISCV_GXX     := $(SFPI_BIN)/riscv-tt-elf-g++
