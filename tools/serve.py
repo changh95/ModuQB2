@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """ModuQB2 one-command server launcher.
 
-Auto-discovers model metadata, tokenizer (directory or embedded GGUF metadata),
-multi-quant Hugging Face downloads (`--quant`), optional speculative drafter
-(`dspark*.gguf`), persistent TP=4 weight cache (`~/.cache/moduqb2/tp4-cache`),
-and starts the sysfs `< 85 C` thermal guard alongside `engine/server/moduqb2_server.py`.
+Accepts either a Hugging Face repo ID (e.g. `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`)
+or a local GGUF directory / file. Automatically downloads the selected quant build,
+detects model metadata, extracts the tokenizer from GGUF metadata when needed,
+enables optional `dspark*.gguf` drafters, caches TP=4 packed weights under
+`~/.cache/moduqb2`, and runs the sysfs `< 85 C` thermal guard alongside
+`engine/server/moduqb2_server.py`.
 
 Usage:
+    python3 tools/serve.py ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
+    python3 tools/serve.py ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --quant IQ1_M
     python3 tools/serve.py ./models/Inkling-2-Mini
-    python3 tools/serve.py ./models/DeepSeek-V4.1-Flash-1214
-    python3 tools/serve.py ./models/DeepSeek-V4.1-Flash-1214 --quant IQ2_XXS --port 8080
     python3 tools/serve.py ./models/DeepSeek-V4.1-Flash-1214 -- --max-ctx 131072
 """
 from __future__ import annotations
@@ -20,11 +22,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -37,7 +42,10 @@ DEFAULT_CACHE_ROOT = Path(os.environ.get("MODUQB2_CACHE_DIR", Path.home() / ".ca
 
 _AUX_GGUF_MARKERS = ("dspark", "dfly", "mtp", "engram", "mmproj")
 _SHARD_SUFFIX_RE = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
+_HF_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _PREFERRED_QUANTS = ("iq3_s", "iq2_xxs", "iq1_m", "q2_k_xl", "iq3_xxs", "iq2_s", "iq1_s")
+_PREFERRED_DSPARK = ("mxfp4", "q8_0", "bf16")
+_TOKENIZER_FILES = {"tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "token_type.json"}
 
 # GGUF value type codes (spec v2 / v3)
 _GGUF_SCALAR_FMTS: dict[int, tuple[str, int]] = {
@@ -136,6 +144,180 @@ def read_gguf_metadata(gguf_path: Path, keys: set[str]) -> dict[str, Any]:
     return out
 
 
+def looks_like_hf_repo(spec: str) -> bool:
+    """Return True when `spec` looks like a Hugging Face `org/repo` ID rather than a local path."""
+    if not spec or spec.startswith((".", "/", "~")):
+        return False
+    if Path(spec).expanduser().exists():
+        return False
+    return bool(_HF_REPO_RE.match(spec))
+
+
+def group_gguf_names(filenames: Sequence[str]) -> dict[str, list[str]]:
+    """Group primary `.gguf` filenames by quant build prefix (stripping `-00001-of-00005`)."""
+    groups: dict[str, list[str]] = {}
+    for name in sorted(filenames):
+        lo = name.lower()
+        if not lo.endswith(".gguf"):
+            continue
+        if any(m in lo for m in _AUX_GGUF_MARKERS):
+            continue
+        stem = name[:-5]
+        build_key = _SHARD_SUFFIX_RE.sub("", stem)
+        groups.setdefault(build_key, []).append(name)
+    return groups
+
+
+def select_build_group(
+    groups: dict[str, list[Any]], quant: str | None
+) -> tuple[str, list[Any], bool]:
+    """Select one quant build group when a directory or HF repo contains multiple quants.
+
+    Returns `(build_name, items, had_multiple)`.
+    """
+    if not groups:
+        raise FileNotFoundError("No primary .gguf model files found.")
+
+    names = sorted(groups.keys())
+    if quant:
+        qlo = quant.lower()
+        matched = [n for n in names if qlo in n.lower()]
+        if not matched:
+            raise FileNotFoundError(
+                f"No GGUF build matching --quant '{quant}'. Available builds: {', '.join(names)}"
+            )
+        chosen = matched[0]
+        return chosen, groups[chosen], len(names) > 1
+
+    if len(names) == 1:
+        chosen = names[0]
+        return chosen, groups[chosen], False
+
+    def _rank(name: str) -> tuple[int, str]:
+        lo = name.lower()
+        for idx, pref in enumerate(_PREFERRED_QUANTS):
+            if pref in lo:
+                return (idx, name)
+        return (len(_PREFERRED_QUANTS), name)
+
+    chosen = min(names, key=_rank)
+    return chosen, groups[chosen], True
+
+
+def select_hf_files(
+    repo_files: Sequence[str],
+    *,
+    quant: str | None = None,
+    include_dspark: bool = True,
+) -> tuple[str, list[str]]:
+    """Select the minimal set of files to download from a Hugging Face GGUF repo."""
+    groups = group_gguf_names(repo_files)
+    build_name, shards, _ = select_build_group(groups, quant)
+    wanted: list[str] = list(shards)
+
+    for name in sorted(repo_files):
+        lo = name.lower()
+        if lo.endswith(".gguf") and "engram" in lo:
+            wanted.append(name)
+        elif name in _TOKENIZER_FILES or (name.startswith("tokenizer/") and Path(name).name in _TOKENIZER_FILES):
+            wanted.append(name)
+
+    if include_dspark and "inkling2" not in build_name.lower() and "inkling-2" not in build_name.lower():
+        dsparks = [n for n in sorted(repo_files) if n.lower().endswith(".gguf") and "dspark" in n.lower()]
+        if dsparks:
+            def _dspark_rank(n: str) -> tuple[int, str]:
+                lo = n.lower()
+                for idx, pref in enumerate(_PREFERRED_DSPARK):
+                    if pref in lo:
+                        return (idx, n)
+                return (len(_PREFERRED_DSPARK), n)
+            wanted.append(min(dsparks, key=_dspark_rank))
+
+    return build_name, wanted
+
+
+def list_hf_repo_files(repo_id: str) -> list[str]:
+    """List top-level files in a Hugging Face model repository via the public Hub API."""
+    url = f"https://huggingface.co/api/models/{repo_id}/tree/main"
+    headers = {"User-Agent": "ModuQB2/0.1"}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            entries = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Hugging Face Hub lookup failed for '{repo_id}' (HTTP {exc.code}). "
+            "Check the repo ID or set HF_TOKEN for private/gated models."
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Could not reach Hugging Face Hub for '{repo_id}': {exc.reason}") from exc
+
+    return [str(e["path"]) for e in entries if isinstance(e, dict) and e.get("type") == "file" and "path" in e]
+
+
+def find_hf_cli() -> list[str]:
+    """Locate the installed Hugging Face CLI (`hf` or legacy `huggingface-cli`)."""
+    hf = shutil.which("hf")
+    if hf:
+        return [hf, "download"]
+    legacy = shutil.which("huggingface-cli")
+    if legacy:
+        return [legacy, "download"]
+    raise FileNotFoundError(
+        "Hugging Face CLI ('hf' or 'huggingface-cli') not found. "
+        "Install it with: pip install -U huggingface_hub"
+    )
+
+
+def ensure_hf_model(
+    repo_id: str,
+    dest_dir: Path,
+    *,
+    quant: str | None,
+    include_dspark: bool,
+    force_download: bool,
+    dry_run: bool,
+) -> tuple[Path, list[str] | None]:
+    """Download required GGUF files for `repo_id` into `dest_dir` if not already present.
+
+    Returns `(dest_dir, download_cmd_or_None)`.
+    """
+    existing_groups = group_model_ggufs(dest_dir) if dest_dir.is_dir() else {}
+    try:
+        repo_files = list_hf_repo_files(repo_id)
+    except RuntimeError:
+        # Offline fallback: if the repo was already downloaded locally, use it directly.
+        if existing_groups and not force_download:
+            return dest_dir, None
+        raise
+
+    build_name, wanted_files = select_hf_files(repo_files, quant=quant, include_dspark=include_dspark)
+    missing = [f for f in wanted_files if force_download or not (dest_dir / f).is_file()]
+    if not missing:
+        return dest_dir, None
+
+    cli = find_hf_cli()
+    dl_cmd = [*cli, repo_id, *wanted_files, "--local-dir", str(dest_dir)]
+    if force_download:
+        dl_cmd.append("--force-download")
+
+    if dry_run:
+        return dest_dir, dl_cmd
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    sys.stderr.write(
+        f"[moduqb2] Download  : {repo_id} ({build_name}, {len(missing)}/{len(wanted_files)} files) -> {dest_dir}\n"
+    )
+    sys.stderr.flush()
+    rc = subprocess.call(dl_cmd)
+    if rc != 0:
+        raise RuntimeError(f"Hugging Face download failed with exit code {rc} for '{repo_id}'.")
+    return dest_dir, dl_cmd
+
+
 def group_model_ggufs(model_path: Path) -> dict[str, list[Path]]:
     """Group primary model `.gguf` files by quant build name (stripping `-00001-of-00005` shard suffix)."""
     if model_path.is_file():
@@ -165,42 +347,6 @@ def group_model_ggufs(model_path: Path) -> dict[str, list[Path]]:
         build_key = _SHARD_SUFFIX_RE.sub("", entry.stem)
         groups.setdefault(build_key, []).append(entry)
     return groups
-
-
-def select_build_group(
-    groups: dict[str, list[Path]], quant: str | None
-) -> tuple[str, list[Path], bool]:
-    """Select one quant build group when a Hugging Face repo folder contains multiple quants.
-
-    Returns `(build_name, shard_paths, had_multiple)`.
-    """
-    if not groups:
-        raise FileNotFoundError("No primary .gguf model files found.")
-
-    names = sorted(groups.keys())
-    if quant:
-        qlo = quant.lower()
-        matched = [n for n in names if qlo in n.lower()]
-        if not matched:
-            raise FileNotFoundError(
-                f"No GGUF build matching --quant '{quant}'. Available builds: {', '.join(names)}"
-            )
-        chosen = matched[0]
-        return chosen, groups[chosen], len(names) > 1
-
-    if len(names) == 1:
-        chosen = names[0]
-        return chosen, groups[chosen], False
-
-    def _rank(name: str) -> tuple[int, str]:
-        lo = name.lower()
-        for idx, pref in enumerate(_PREFERRED_QUANTS):
-            if pref in lo:
-                return (idx, name)
-        return (len(_PREFERRED_QUANTS), name)
-
-    chosen = min(names, key=_rank)
-    return chosen, groups[chosen], True
 
 
 def stage_isolated_pack_dir(
@@ -381,22 +527,76 @@ class LaunchPlan:
     thermal_guard: bool
     abort_c: float
     multi_quant_note: str | None = None
+    download_cmd: list[str] | None = None
 
 
 def build_launch_plan(ns: argparse.Namespace, extra_engine_args: list[str]) -> LaunchPlan:
-    model_path = Path(ns.model).expanduser().resolve()
-    if not model_path.exists():
-        raise FileNotFoundError(
-            f"Model path not found: {model_path}\n"
-            "Download a GGUF model from Hugging Face first, then run:\n"
-            "  python3 tools/serve.py /path/to/downloaded-model"
+    cache_root = Path(ns.cache_dir).expanduser().resolve() if ns.cache_dir else DEFAULT_CACHE_ROOT
+    tp4_cache_dir = None if ns.no_cache else (
+        Path(ns.cache_dir).expanduser().resolve() if ns.cache_dir else (cache_root / "tp4-cache")
+    )
+
+    download_cmd: list[str] | None = None
+    if looks_like_hf_repo(ns.model):
+        models_root = Path(ns.models_dir).expanduser().resolve() if ns.models_dir else (cache_root / "models")
+        dest_dir = models_root / ns.model.replace("/", "--")
+        model_path, download_cmd = ensure_hf_model(
+            ns.model,
+            dest_dir,
+            quant=ns.quant,
+            include_dspark=not ns.no_dspark,
+            force_download=ns.force_download,
+            dry_run=ns.dry_run,
         )
+        # In --dry-run mode before the model is actually downloaded on disk, return a preview plan.
+        if ns.dry_run and download_cmd is not None and not group_model_ggufs(model_path):
+            engine_path = Path(ns.engine).expanduser().resolve()
+            model_name = ns.model_name or ns.model.split("/", 1)[1]
+            tok_preview = cache_root / "tokenizers" / f"{model_name[:40]}-auto"
+            engine_flags = ["--pack", str(model_path)]
+            if tp4_cache_dir is not None:
+                engine_flags.extend(["--cache-dir", str(tp4_cache_dir)])
+            if not ns.no_gsq_opt:
+                engine_flags.append("--gsq-opt")
+            engine_flags.extend(extra_engine_args)
+            server_cmd = [
+                sys.executable, str(DEFAULT_SERVER),
+                "--host", ns.host, "--port", str(ns.port),
+                "--model-name", model_name,
+                "--tokenizer", str(tok_preview),
+                "--engine", str(engine_path),
+                "--", *engine_flags,
+            ]
+            return LaunchPlan(
+                model_name=model_name,
+                arch=None,
+                build_name=ns.quant or "auto",
+                pack_path=model_path,
+                tokenizer_path=tok_preview,
+                tokenizer_source="auto (will extract from downloaded GGUF)",
+                dspark_path=None,
+                cache_dir=tp4_cache_dir,
+                server_cmd=server_cmd,
+                host=ns.host,
+                port=ns.port,
+                thermal_guard=not ns.no_thermal_guard,
+                abort_c=float(ns.abort_c),
+                download_cmd=download_cmd,
+            )
+    else:
+        model_path = Path(ns.model).expanduser().resolve()
+        if not model_path.exists():
+            raise FileNotFoundError(
+                f"Model path not found: {model_path}\n"
+                "Pass a Hugging Face repo ID (e.g. ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) "
+                "or a local GGUF directory."
+            )
 
     groups = group_model_ggufs(model_path)
     if not groups:
         raise FileNotFoundError(
             f"No primary .gguf model file found in {model_path}. "
-            "Pass a Hugging Face GGUF download directory or a single .gguf file."
+            "Pass a Hugging Face repo ID, a GGUF directory, or a single .gguf file."
         )
 
     build_name, shards, had_multiple = select_build_group(groups, ns.quant)
@@ -405,11 +605,6 @@ def build_launch_plan(ns: argparse.Namespace, extra_engine_args: list[str]) -> L
     meta = read_gguf_metadata(primary_gguf, {"general.architecture", "general.basename", "general.name"})
     arch = meta.get("general.architecture") if isinstance(meta.get("general.architecture"), str) else None
     model_name = resolve_model_name(model_path, meta, ns.model_name)
-
-    cache_root = Path(ns.cache_dir).expanduser().resolve() if ns.cache_dir else DEFAULT_CACHE_ROOT
-    tp4_cache_dir = None if ns.no_cache else (
-        Path(ns.cache_dir).expanduser().resolve() if ns.cache_dir else (cache_root / "tp4-cache")
-    )
 
     tok_path, tok_src = resolve_tokenizer(
         model_path, primary_gguf, cache_root, ns.tokenizer, extract=not ns.dry_run
@@ -486,6 +681,7 @@ def build_launch_plan(ns: argparse.Namespace, extra_engine_args: list[str]) -> L
         thermal_guard=not ns.no_thermal_guard,
         abort_c=float(ns.abort_c),
         multi_quant_note=multi_quant_note,
+        download_cmd=download_cmd,
     )
 
 
@@ -500,6 +696,8 @@ def _print_plan(plan: LaunchPlan) -> None:
     cache_str = str(plan.cache_dir) if plan.cache_dir else "disabled"
     if plan.multi_quant_note:
         sys.stderr.write(f"[moduqb2] Note      : {plan.multi_quant_note}\n")
+    if plan.download_cmd:
+        sys.stderr.write(f"[moduqb2] Download  : {' '.join(plan.download_cmd)}\n")
     sys.stderr.write(
         f"[moduqb2] Model     : {plan.model_name}{arch_str}\n"
         f"[moduqb2] Build     : {plan.build_name}\n"
@@ -522,10 +720,12 @@ def parse_args(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace, l
 
     ap = argparse.ArgumentParser(
         prog="tools/serve.py",
-        description="ModuQB2 one-command OpenAI/Anthropic server launcher with auto-discovery and thermal guard.",
+        description="ModuQB2 one-command OpenAI/Anthropic server launcher (HF repo ID or local GGUF path).",
     )
-    ap.add_argument("model", help="Path to a Hugging Face GGUF download directory or single .gguf file")
-    ap.add_argument("--quant", default=None, help="Select quant build when multiple quants exist in one dir (e.g. IQ1_M, IQ3_S)")
+    ap.add_argument("model", help="Hugging Face repo ID (e.g. ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) or local path")
+    ap.add_argument("--quant", default=None, help="Select quant build when multiple quants exist (e.g. IQ1_M, IQ3_S)")
+    ap.add_argument("--models-dir", default=os.environ.get("MODUQB2_MODELS_DIR"), help="Download dir for HF repos (default: ~/.cache/moduqb2/models)")
+    ap.add_argument("--force-download", action="store_true", help="Re-download HF model files even if present locally")
     ap.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--model-name", default=None, help="Override served model ID (default: auto from GGUF)")
@@ -554,6 +754,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     _print_plan(plan)
 
     if ns.dry_run:
+        if plan.download_cmd:
+            print(" ".join(plan.download_cmd))
         print(" ".join(plan.server_cmd))
         return 0
 

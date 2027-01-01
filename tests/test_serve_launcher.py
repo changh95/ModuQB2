@@ -185,10 +185,49 @@ def test_multi_quant_hf_repo_isolation() -> None:
         assert plan3.pack_path == (ink_dir / "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf").resolve()
 
 
+def test_hf_repo_detection_and_file_selection() -> None:
+    assert serve.looks_like_hf_repo("ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF")
+    assert serve.looks_like_hf_repo("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF")
+    assert not serve.looks_like_hf_repo("./models/Inkling-2-Mini")
+    assert not serve.looks_like_hf_repo("/tmp/model")
+    assert not serve.looks_like_hf_repo("~/models/ds41")
+
+    ds_repo_files = [
+        "README.md",
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00002-of-00002.gguf",
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00002.gguf",
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00002.gguf",
+        "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf",
+        "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    ]
+    bname, wanted = serve.select_hf_files(ds_repo_files, quant="IQ1_M", include_dspark=True)
+    assert "IQ1_M" in bname
+    assert wanted == [
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00002.gguf",
+        "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00002-of-00002.gguf",
+        "DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf",
+        "dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf",
+    ], wanted
+
+    ink_repo_files = [
+        "Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf",
+        "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+        "dspark-Inkling-2-Mini-BF16.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "mmproj-Inkling-2-Mini-BF16.gguf",
+    ]
+    bname2, wanted2 = serve.select_hf_files(ink_repo_files, quant=None, include_dspark=True)
+    assert "IQ3_S" in bname2
+    assert wanted2 == ["Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"], wanted2
+
+
 def main() -> int:
     test_gguf_embedded_tokenizer_and_auto_discovery()
     test_tokenizer_priority_and_optional_flags()
     test_multi_quant_hf_repo_isolation()
+    test_hf_repo_detection_and_file_selection()
     print("[PASS] test_serve_launcher: all checks passed")
     return 0
 

@@ -54,27 +54,20 @@ make test
 
 ## How to Run
 
-### 1. Download a Model from Hugging Face
+Pass a Hugging Face model ID (downloaded automatically on first run) or a local GGUF directory:
 
 ```sh
 # Quick start: Inkling-2-Mini (~11.4 GB)
-hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF \
-  Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
-  --local-dir ./models/Inkling-2-Mini
+python3 tools/serve.py ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF
 
-# Flagship: DeepSeek-V4.1-Flash-1214 (748.5B MoE + Engram + DSpark drafter)
-hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
-  --include "*IQ1_M*" "*Engram*" "*dspark*" \
-  --local-dir ./models/DeepSeek-V4.1-Flash-1214
-```
+# Flagship: DeepSeek-V4.1-Flash-1214 (748.5B MoE; pass --quant IQ1_M or IQ2_XXS)
+python3 tools/serve.py ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --quant IQ1_M
 
-### 2. Run the Server
-
-```sh
+# Or run from an already-downloaded local directory
 python3 tools/serve.py ./models/Inkling-2-Mini
 ```
 
-`tools/serve.py` automatically detects the model and quant build, extracts the tokenizer directly from the GGUF file, enables `dspark*.gguf` if present, caches TP=4 packed weights under `~/.cache/moduqb2`, and runs the `< 85 °C` sysfs thermal guard in the background.
+`tools/serve.py` automatically downloads only the selected quant (plus Engram and optional DSpark drafter when present), extracts the tokenizer directly from the GGUF file, caches TP=4 packed weights under `~/.cache/moduqb2`, and runs the `< 85 °C` sysfs thermal guard in the background.
 
 Endpoints exposed on `http://localhost:8080`:
 
