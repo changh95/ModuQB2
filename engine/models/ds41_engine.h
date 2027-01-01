@@ -15,6 +15,8 @@
 #include "quant_api.h"
 #include "sampling.h"
 #include "spec_api.h"
+#include "spec_tree.h"
+#include "lossless_verify.h"
 #include "thermal_pacer.h"
 #include "tier_manager.h"
 #include "tp4_pool.h"
@@ -69,6 +71,7 @@ struct EngineOptions {
     uint32_t dspark_block = 5u;
     float dspark_conf = 0.50f;
     float dspark_cum = 0.0f;
+    bool price_adaptive = false;    // M3.3: PRICE adaptive speculation depth & confidence budget
     bool suffix_lookahead = true;
     bool warm_engram = true;
     bool profile = false;
@@ -509,7 +512,10 @@ public:
     void forward_batch(const std::vector<int32_t> &hist, uint32_t p0, uint32_t T,
                        bool compute_head, bool capture_taps, bool save_backup,
                        uint16_t *logits_bf16_out, uint32_t *greedy_out, float *taps_out,
-                       bool yoco_kv_only = false) {
+                       bool yoco_kv_only = false,
+                       TopKLogits64 *top64_out = nullptr,
+                       float sample_temp = 0.0f, float sample_top_p = 1.0f,
+                       uint32_t sample_top_k = 0u, float sample_min_p = 0.0f) {
         using Clock = std::chrono::steady_clock;
         const auto t_fwd0 = Clock::now();
         const uint32_t L = opt_.n_layers;
@@ -1151,11 +1157,16 @@ public:
         if (active_tokens_.size() < seq_len_) active_tokens_.resize(seq_len_);
         for (uint32_t t = 0; t < T; ++t) active_tokens_[p0 + t] = hist[p0 + t];
 
-        // Final collapse + output_norm + zero-copy 4-chip parallel LM Head & 4-way AVX-512 Argmax!
+        // Final collapse + output_norm + zero-copy 4-chip parallel LM Head & 4-way AVX-512 Argmax / Top-64!
         if (compute_head) {
             const auto th = Clock::now();
             collapse_norm_batch_avx512(H.data(), pre.data(), out_norm_w_.data(), T, eps_, x_bf16.data());
-            tp4_.exec_head_argmax_tp4(run_lm_head_, x_bf16.data(), kDim, kVocab / kChips, T, logits_bf16_out, greedy_out);
+            if (top64_out != nullptr && sample_temp > 0.0f) {
+                tp4_.exec_head_top64_tp4(run_lm_head_, x_bf16.data(), kDim, kVocab / kChips, T,
+                                         sample_temp, sample_top_p, sample_top_k, sample_min_p, top64_out);
+            } else {
+                tp4_.exec_head_argmax_tp4(run_lm_head_, x_bf16.data(), kDim, kVocab / kChips, T, logits_bf16_out, greedy_out);
+            }
             prof_.bh_head_ms += ms_since(th);
         }
 
@@ -1221,10 +1232,15 @@ public:
         prof_.dspark_seed_ms += ms_since(ts);
     }
 
-    uint32_t dspark_draft(uint32_t p0, uint32_t anchor_tok, uint32_t *draft_toks_out) {
+    uint32_t dspark_draft(uint32_t p0, uint32_t anchor_tok, uint32_t *draft_toks_out,
+                          TopKLogits64 *draft_q_out = nullptr,
+                          float sample_temp = 0.0f, float sample_top_p = 1.0f,
+                          uint32_t sample_top_k = 0u, float sample_min_p = 0.0f,
+                          uint64_t *rng_state = nullptr,
+                          uint32_t max_depth_ov = 0u, float conf_ov = -1.0f, float cum_ov = -1.0f) {
         if (!dspark_enabled_) return 0u;
         const auto td = std::chrono::steady_clock::now();
-        const uint32_t T = dspark_block_;
+        const uint32_t T = (max_depth_ov > 0u) ? std::min(dspark_block_, max_depth_ov) : dspark_block_;
         const uint32_t nw_ring = std::min(p0, kWindow);
         const uint32_t w_start = (p0 > kWindow) ? (p0 - kWindow) : 0u;
         const uint32_t n_tot = nw_ring + T;
@@ -1372,24 +1388,33 @@ public:
         collapse_norm_batch_avx512(H.data(), pre.data(), ds_out_norm_.data(), T, dspark_eps_, x_bf16.data(), xh.data());
         tp4_.exec_dspark_head_store_tp4(run_draft_head_, x_bf16.data(), kDim, kVocab / kChips, T);
 
-        // T sequential Markov bias + 4-chip parallel AVX-512 argmax + confidence gating (incl. t == 0 -> keep=0!)
+        // T sequential Markov bias + 4-chip parallel AVX-512 argmax / Top-64 + confidence gating (incl. t == 0 -> keep=0!)
+        const float min_cf = (conf_ov >= 0.0f) ? conf_ov : opt_.dspark_conf;
+        const float min_cum = (cum_ov >= 0.0f) ? cum_ov : opt_.dspark_cum;
+        const bool sampled_mode = (draft_q_out != nullptr && sample_temp > 0.0f && rng_state != nullptr);
         uint32_t prev_tok = anchor_tok;
         uint32_t n_emit = 0;
         float cum_conf = 1.0f;
         for (uint32_t t = 0; t < T; ++t) {
             const uint16_t *mk_e = ds_mk_w1_bf16_.data() + size_t(prev_tok) * kDsparkRank;
-            // Check confidence FIRST for t == 0? Note: confidence depends on xh[t] & mk_e(prev_tok), independent of best_tok!
             float dot = dot_f32_avx512(xh.data() + size_t(t) * kDim, ds_conf_proj_.data(), kDim);
             for (uint32_t j = 0; j < kDsparkRank; ++j) {
                 dot += bf16_to_f32_scalar(mk_e[j]) * ds_conf_proj_[kDim + j];
             }
             const float cf = fast_sigmoid(dot);
             cum_conf *= cf;
-            if (cf < opt_.dspark_conf || (opt_.dspark_cum > 0.0f && cum_conf < opt_.dspark_cum)) {
+            if (cf < min_cf || (min_cum > 0.0f && cum_conf < min_cum)) {
                 break; // Skips unnecessary markov_w2 + avoids low-confidence multi-token verify!
             }
-            const uint32_t best_tok =
-                tp4_.exec_dspark_markov_argmax_tp4(ds_run_mk_w2_, mk_e, kDsparkRank, kVocab / kChips, t);
+            uint32_t best_tok = 0u;
+            if (sampled_mode) {
+                draft_q_out[n_emit] = tp4_.exec_dspark_markov_top64_tp4(
+                    ds_run_mk_w2_, mk_e, kDsparkRank, kVocab / kChips, t,
+                    sample_temp, sample_top_p, sample_top_k, sample_min_p);
+                best_tok = draft_q_out[n_emit].sample(*rng_state);
+            } else {
+                best_tok = tp4_.exec_dspark_markov_argmax_tp4(ds_run_mk_w2_, mk_e, kDsparkRank, kVocab / kChips, t);
+            }
             draft_toks_out[n_emit++] = best_tok;
             prev_tok = best_tok;
         }
@@ -1504,15 +1529,36 @@ public:
         // Reset profiler after prefill so stage breakdown reflects pure decode ms/round!
         prof_.reset();
         const auto td0 = Clock::now();
-        const bool can_spec = dspark_enabled_ && !sampler_->needs_logits();
+        const bool can_spec_greedy = dspark_enabled_ && !sampler_->needs_logits();
+        const bool can_spec_lossless_temp =
+            dspark_enabled_ && (sp.temperature > 0.0) && (std::fabs(sp.repetition_penalty - 1.0) < 1e-6);
+        uint64_t spec_rng = sp.seeded ? (sp.seed ^ 0x9E3779B97F4A7C15ull) : 0x517CC1B727220A95ull;
+        PriceController price_ctrl;
+        if (opt_.price_adaptive) {
+            PriceConfig pc{};
+            pc.min_depth = 1u;
+            pc.max_depth_cap = dspark_block_;
+            pc.init_acc_ema = 0.65f;
+            price_ctrl.reset(pc);
+        }
 
         while (st.generated.size() < max_new && hist.size() < opt_.max_ctx) {
             const uint32_t pos = uint32_t(hist.size()) - 1u;
             const uint32_t rem = std::min<uint32_t>(max_new - uint32_t(st.generated.size()),
                                                     opt_.max_ctx - uint32_t(hist.size()));
-            if (can_spec && rem >= 2u) {
+            if (can_spec_greedy && rem >= 2u) {
+                const auto trnd0 = Clock::now();
                 uint32_t drafts[8]{};
-                uint32_t n_d = dspark_draft(pos, uint32_t(hist.back()), drafts);
+                uint32_t max_d_ov = 0u;
+                float cf_ov = -1.0f, cum_ov = -1.0f;
+                if (opt_.price_adaptive) {
+                    const PriceBudget pb = price_ctrl.recommend();
+                    max_d_ov = pb.max_depth;
+                    cf_ov = pb.min_token_conf;
+                    cum_ov = pb.min_cum_conf;
+                }
+                uint32_t n_d = dspark_draft(pos, uint32_t(hist.back()), drafts, nullptr,
+                                            0.0f, 1.0f, 0u, 0.0f, nullptr, max_d_ov, cf_ov, cum_ov);
                 // Optional verbatim suffix lookahead extension (lossless, min_len = 6, up to T = 8)
                 if (opt_.suffix_lookahead && n_d < 7u) {
                     n_d = extend_verbatim_suffix(hist, drafts, n_d, std::min<uint32_t>(7u, rem - 1u));
@@ -1527,6 +1573,7 @@ public:
                 st.drafts_offered += n_d;
 
                 uint32_t keep = 0u;
+                uint32_t rnd_acc = 0u;
                 bool stopped = false;
                 for (uint32_t i = 0; i < T; ++i) {
                     const int32_t target = int32_t(greedy_arr[i]);
@@ -1544,6 +1591,7 @@ public:
                     }
                     if (i < n_d && uint32_t(target) == drafts[i]) {
                         st.drafts_accepted++;
+                        rnd_acc++;
                     } else {
                         // Mismatch or final bonus token: replace tail and stop accepting
                         hist.resize(size_t(pos) + i + 1u);
@@ -1560,6 +1608,69 @@ public:
                 if (stopped) hist.resize(size_t(pos) + keep);
                 if (keep < T) rollback_verify(pos, keep, T);
                 dspark_seed(pos, keep, ver_taps.data());
+                if (opt_.price_adaptive) price_ctrl.observe_round(n_d, rnd_acc, ms_since(trnd0));
+                lfu_tracker_.step(keep);
+                prof_.rounds++;
+                prof_.tokens += keep;
+                if (stopped) break;
+            } else if (can_spec_lossless_temp && rem >= 2u) {
+                // M3.3: Lossless T > 0 Leviathan Speculative Verification via compact TopKLogits64 (512 B/tok)!
+                const auto trnd0 = Clock::now();
+                uint32_t drafts[8]{};
+                TopKLogits64 draft_q[8]{};
+                TopKLogits64 target_p[8]{};
+                uint32_t max_d_ov = 0u;
+                float cf_ov = -1.0f, cum_ov = -1.0f;
+                if (opt_.price_adaptive) {
+                    const PriceBudget pb = price_ctrl.recommend();
+                    max_d_ov = pb.max_depth;
+                    cf_ov = pb.min_token_conf;
+                    cum_ov = pb.min_cum_conf;
+                }
+                uint32_t n_d = dspark_draft(pos, uint32_t(hist.back()), drafts, draft_q,
+                                            float(sp.temperature), float(sp.top_p), uint32_t(sp.top_k),
+                                            float(sp.min_p), &spec_rng, max_d_ov, cf_ov, cum_ov);
+                if (n_d > rem - 1u) n_d = rem - 1u;
+
+                const uint32_t T = 1u + n_d;
+                for (uint32_t i = 0; i < n_d; ++i) hist.push_back(int32_t(drafts[i]));
+                forward_batch(hist, pos, T, /*compute_head=*/true, /*capture_taps=*/true, /*save_backup=*/(T > 1u),
+                              nullptr, nullptr, ver_taps.data(), /*yoco_kv_only=*/false,
+                              target_p, float(sp.temperature), float(sp.top_p), uint32_t(sp.top_k), float(sp.min_p));
+                st.rounds++;
+                st.drafts_offered += n_d;
+
+                const SpecVerifyResult vres =
+                    LeviathanVerifier::verify_chain_top64(target_p, draft_q, drafts, n_d, spec_rng);
+                uint32_t keep = 0u;
+                bool stopped = false;
+                for (uint32_t i = 0; i < vres.n_emitted; ++i) {
+                    const int32_t tok_i = int32_t(vres.tokens[i]);
+                    if (is_stop(tok_i)) {
+                        keep = i + 1u;
+                        st.hit_eos = true;
+                        stopped = true;
+                        break;
+                    }
+                    st.generated.push_back(tok_i);
+                    if (on_token && !on_token(tok_i)) {
+                        keep = i + 1u;
+                        stopped = true;
+                        break;
+                    }
+                    if (i < vres.n_accepted_drafts) {
+                        st.drafts_accepted++;
+                    } else {
+                        hist.resize(size_t(pos) + i + 1u);
+                        hist.push_back(tok_i);
+                        keep = i + 1u;
+                        break;
+                    }
+                }
+                if (stopped) hist.resize(size_t(pos) + keep);
+                if (keep < T) rollback_verify(pos, keep, T);
+                dspark_seed(pos, keep, ver_taps.data());
+                if (opt_.price_adaptive) price_ctrl.observe_round(n_d, vres.n_accepted_drafts, ms_since(trnd0));
                 lfu_tracker_.step(keep);
                 prof_.rounds++;
                 prof_.tokens += keep;

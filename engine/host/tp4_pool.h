@@ -8,6 +8,7 @@
 #include "bh_gsq_device.h"
 #include "bh_gsq_quant.h"
 #include "cpu_simd.h"
+#include "lossless_verify.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -518,6 +519,129 @@ public:
             }
         }
         return bi;
+    }
+
+    // Merge 4 per-chip TopKLogits64 shards (extracted with top_p=1, top_k=0, min_p=0) into exact global TopKLogits64.
+    static TopKLogits64 merge_4chip_top64(const std::array<TopKLogits64, kChips> &shards,
+                                          uint32_t out_rows_chip,
+                                          float top_p, uint32_t top_k, float min_p) noexcept {
+        TopKLogits64 out;
+        out.clear();
+        double max_lz = -std::numeric_limits<double>::infinity();
+        for (uint32_t c = 0u; c < kChips; ++c) {
+            if (shards[c].count > 0u && double(shards[c].log_z) > max_lz) max_lz = double(shards[c].log_z);
+        }
+        if (!std::isfinite(max_lz)) return out;
+
+        double z_global = 0.0;
+        for (uint32_t c = 0u; c < kChips; ++c) {
+            if (shards[c].count > 0u) z_global += std::exp(double(shards[c].log_z) - max_lz);
+        }
+        const double global_log_z = max_lz + std::log(std::max(z_global, 1e-300));
+        out.log_z = float(global_log_z);
+
+        struct Cand { uint32_t id; double p; };
+        Cand cands[kChips * TopKLogits64::kMaxK];
+        uint32_t n = 0u;
+        for (uint32_t c = 0u; c < kChips; ++c) {
+            const auto &s = shards[c];
+            if (s.count == 0u) continue;
+            const double shard_mass = std::exp(double(s.log_z) - global_log_z);
+            const double kept_frac  = std::max(0.0, 1.0 - double(s.residual_mass));
+            const double scale      = shard_mass * kept_frac;
+            const uint32_t base_id  = c * out_rows_chip;
+            for (uint32_t i = 0u; i < s.count; ++i) {
+                const double gp = double(s.probs[i]) * scale;
+                if (gp > 0.0) cands[n++] = {base_id + s.ids[i], gp};
+            }
+        }
+        if (n == 0u) return out;
+        const uint32_t n_top = std::min(n, TopKLogits64::kMaxK);
+        auto cmp = [](const Cand &a, const Cand &b) noexcept {
+            return (a.p > b.p) || (a.p == b.p && a.id < b.id);
+        };
+        if (n > n_top) std::partial_sort(cands, cands + n_top, cands + n, cmp);
+        else           std::sort(cands, cands + n_top, cmp);
+
+        uint32_t kept = n_top;
+        if (top_k > 0u && top_k < kept) kept = top_k;
+        if (min_p > 0.0f && kept > 1u) {
+            const double floor_p = double(min_p) * cands[0].p;
+            uint32_t mp = 1u;
+            while (mp < kept && cands[mp].p >= floor_p) ++mp;
+            kept = mp;
+        }
+        double sum_kept = 0.0;
+        for (uint32_t i = 0u; i < kept; ++i) sum_kept += cands[i].p;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            const double base = (top_k > 0u || min_p > 0.0f) ? sum_kept : 1.0;
+            const double cutoff = double(top_p) * base;
+            double acc = 0.0;
+            uint32_t nuc = 0u;
+            while (nuc < kept) {
+                acc += cands[nuc++].p;
+                if (acc >= cutoff) break;
+            }
+            kept = std::max(1u, nuc);
+            sum_kept = acc;
+        }
+        const double inv = (sum_kept > 0.0) ? (1.0 / sum_kept) : 0.0;
+        for (uint32_t i = 0u; i < kept; ++i) {
+            out.ids[i] = cands[i].id;
+            out.probs[i] = float(cands[i].p * inv);
+        }
+        out.count = kept;
+        out.residual_mass = float(std::clamp(1.0 - sum_kept, 0.0, 1.0));
+        return out;
+    }
+
+    // M3.3: Zero-copy 4-chip parallel LM Head -> compact TopKLogits64[T] (512 B/tok, 500x smaller than full logits!)
+    void exec_head_top64_tp4(uint32_t run_id, const uint16_t *x_bf16, uint32_t k, uint32_t out_rows_chip,
+                             uint32_t T, float temperature, float top_p, uint32_t top_k, float min_p,
+                             TopKLogits64 *top64_out) {
+        const size_t need = size_t(T) * out_rows_chip;
+        for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
+        std::array<std::array<TopKLogits64, 16u>, kChips> c_top{};
+        const uint32_t n_t = std::min(T, 16u);
+        pool_.run([&](uint32_t c) {
+            devs_[c]->exec_run_batch_bf16(run_id, x_bf16, k, sc_out_[c].data(), out_rows_chip, n_t);
+            for (uint32_t t = 0u; t < n_t; ++t) {
+                c_top[c][t].extract_top64_from_bf16(sc_out_[c].data() + size_t(t) * out_rows_chip,
+                                                    out_rows_chip, temperature, 1.0f, 0u, 0.0f);
+            }
+        });
+        for (uint32_t t = 0u; t < n_t; ++t) {
+            std::array<TopKLogits64, kChips> shards{c_top[0][t], c_top[1][t], c_top[2][t], c_top[3][t]};
+            top64_out[t] = merge_4chip_top64(shards, out_rows_chip, top_p, top_k, min_p);
+        }
+    }
+
+    // M3.3: 4-chip parallel DSpark Markov bias add -> exact global TopKLogits64 for lossless T > 0 drafting!
+    TopKLogits64 exec_dspark_markov_top64_tp4(uint32_t run_mk_w2, const uint16_t *mk_e, uint32_t rank,
+                                              uint32_t out_rows_chip, uint32_t head_tok_idx,
+                                              float temperature, float top_p, uint32_t top_k, float min_p) {
+        for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < out_rows_chip) sc_out_[c].resize(out_rows_chip);
+        std::array<TopKLogits64, kChips> shards{};
+        pool_.run([&](uint32_t c) {
+            devs_[c]->exec_run_batch_bf16(run_mk_w2, mk_e, rank, sc_out_[c].data(), out_rows_chip, 1u);
+            const uint16_t *ha = sc_head_[c].data() + size_t(head_tok_idx) * out_rows_chip;
+            const uint16_t *hb = sc_out_[c].data();
+            std::vector<float> sum_f32(out_rows_chip);
+            uint32_t i = 0u;
+#if defined(__AVX512F__)
+            const uint32_t vn = out_rows_chip & ~15u;
+            for (; i < vn; i += 16u) {
+                const __m512 va = _mm512_castsi512_ps(_mm512_slli_epi32(
+                    _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(ha + i))), 16));
+                const __m512 vb = _mm512_castsi512_ps(_mm512_slli_epi32(
+                    _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(hb + i))), 16));
+                _mm512_storeu_ps(sum_f32.data() + i, _mm512_add_ps(va, vb));
+            }
+#endif
+            for (; i < out_rows_chip; ++i) sum_f32[i] = bf16_to_f32_scalar(ha[i]) + bf16_to_f32_scalar(hb[i]);
+            shards[c].extract_top64_from_f32(sum_f32.data(), out_rows_chip, temperature, 1.0f, 0u, 0.0f);
+        });
+        return merge_4chip_top64(shards, out_rows_chip, top_p, top_k, min_p);
     }
 
     // Fused TP=4 MoE layer (1 doorbell across 4 chips + 4-way AVX-512 AllReduce) + optional concurrent CPU offload fn!

@@ -42,6 +42,10 @@ static void print_usage() {
                  "  --prefill-chunk N       Prefill chunk size 16..4096 (default 512)\n"
                  "  --dspark-block N        DSpark draft block size 1..5 (default 5)\n"
                  "  --dspark-conf F         DSpark confidence threshold (default 0.50)\n"
+                 "  --price                 Enable M3.3 PRICE adaptive speculation depth & confidence\n"
+                 "  --temp F                Sampling temperature (default 0 = greedy; >0 uses lossless Leviathan spec!)\n"
+                 "  --top-p F               Nucleus sampling top-p (default 1.0)\n"
+                 "  --seed N                Deterministic RNG seed for sampled generation\n"
                  "  --no-suffix             Disable verbatim suffix lookahead\n"
                  "  --prompts FILE.jsonl    Run JSONL prompts {\"name\", \"prompt_ids\"}\n"
                  "  --out FILE.jsonl        Write generated token IDs JSONL\n"
@@ -145,6 +149,7 @@ static int run_serve(Ds41Tp4Engine &eng) {
 
 int main(int argc, char **argv) {
     EngineOptions opt;
+    SamplingParams cli_sp{};
     std::string prompts_path, out_path;
     uint32_t max_new = 128u;
     bool serve_mode = false;
@@ -191,6 +196,10 @@ int main(int argc, char **argv) {
         else if (a == "--dspark-block" && hv) opt.dspark_block = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dspark-conf" && hv) opt.dspark_conf = std::stof(argv[++i]);
         else if (a == "--dspark-cum" && hv) opt.dspark_cum = std::stof(argv[++i]);
+        else if (a == "--price") opt.price_adaptive = true;
+        else if (a == "--temp" && hv) cli_sp.temperature = std::stod(argv[++i]);
+        else if (a == "--top-p" && hv) cli_sp.top_p = std::stod(argv[++i]);
+        else if (a == "--seed" && hv) { cli_sp.seeded = true; cli_sp.seed = std::stoull(argv[++i]); }
         else if (a == "--no-suffix") opt.suffix_lookahead = false;
         else if (a == "--layers" && hv) opt.n_layers = uint32_t(std::stoul(argv[++i]));
         else if (a == "--prompts" && hv) prompts_path = argv[++i];
@@ -247,7 +256,7 @@ int main(int argc, char **argv) {
             if (const Json *jm = j.find("max_new"); jm && jm->type == Json::Type::number) cur_max = uint32_t(jm->number);
 
             eng.prof().reset();
-            auto st = eng.generate(pids, cur_max);
+            auto st = eng.generate(pids, cur_max, cli_sp);
             const uint32_t dec_toks = (st.generated.size() > 1u) ? uint32_t(st.generated.size() - 1u) : 0u;
             const double dec_tps = (st.decode_ms > 0.0 && dec_toks > 0u) ? (1000.0 * double(dec_toks) / st.decode_ms) : 0.0;
             const double acc_pct = st.drafts_offered ? (100.0 * double(st.drafts_accepted) / double(st.drafts_offered)) : 0.0;

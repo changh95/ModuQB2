@@ -76,11 +76,28 @@ public:
 
     uint32_t device_id() const { return id_; }
     size_t usable_tiles() const { return coords_.size(); }
+    uint32_t tile_coord(size_t tile_idx) const { return coords_.at(tile_idx); }
+    static constexpr uint32_t dram_coord_ep(uint32_t channel, uint32_t ep = 0u) noexcept {
+        constexpr uint32_t kX[8] = {17u, 17u, 17u, 17u, 18u, 18u, 18u, 18u};
+        constexpr uint32_t kY[8] = {12u, 15u, 18u, 21u, 12u, 15u, 18u, 21u};
+        return kX[channel & 7u] | ((kY[channel & 7u] + (ep % 3u)) << 6);
+    }
 
     void load_firmware(const uint8_t *fw_bytes, size_t fw_size);
     void write_dram(uint32_t channel, uint64_t offset, const void *src, size_t bytes);
+    void read_dram(uint32_t channel, uint64_t offset, void *dst, size_t bytes);
     void write_tile_l1(size_t tile_idx, uint32_t l1_addr, const void *src, size_t bytes);
     void read_tile_l1(size_t tile_idx, uint32_t l1_addr, void *dst, size_t bytes);
+
+    // Auxiliary BAR0 2 MiB TLB windows (slots 0..8 -> windows 190..198, strictly < 200) for ERISC1 / ETH tiles.
+    void map_aux_tlb(uint32_t slot, uint32_t noc_coord, uint64_t local_addr = 0ull);
+    void write_aux_l1(uint32_t slot, uint32_t l1_addr, const void *src, size_t bytes);
+    void read_aux_l1(uint32_t slot, uint32_t l1_addr, void *dst, size_t bytes);
+    void write_aux_l1_u32(uint32_t slot, uint32_t l1_addr, uint32_t val);
+    uint32_t read_aux_l1_u32(uint32_t slot, uint32_t l1_addr);
+    void write_noc_reg(uint32_t noc_coord, uint32_t reg_addr, uint32_t val);
+    uint32_t read_noc_reg(uint32_t noc_coord, uint32_t reg_addr);
+    void set_l2cpu_power(bool enable);
 
     // Run a verified 120-tile mixed-precision MatVec silicon check + bandwidth microbenchmark.
 

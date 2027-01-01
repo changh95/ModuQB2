@@ -47,7 +47,7 @@ DEPS := $(RUNTIME_OBJS:.o=.d) $(ENGINE_OBJS:.o=.d)
 
 .PHONY: all firmware bench test clean
 
-all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager
+all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane
 
 build:
 	mkdir -p $@
@@ -99,17 +99,29 @@ build/test-kv-engine: tests/test_kv_engine.cpp engine/kv/kv_fp4.h engine/kv/tasq
 build/test-tier-manager: tests/test_tier_manager.cpp engine/host/tier_manager.h engine/host/thermal_pacer.h | build
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_tier_manager.cpp $(LDFLAGS)
 
+# Device-free M3.3 Universal Speculative Engine unit test (Comb Tree, PRICE, Top64, Chi2 Lossless T>0)
+build/test-spec-engine: tests/test_spec_engine.cpp engine/spec/spec_api.h engine/spec/spec_tree.h engine/spec/lossless_verify.h engine/host/cpu_simd.h | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_spec_engine.cpp $(LDFLAGS)
+
+# Device-free M3.2 SiFive X280 RVV 1.0 co-processor plane unit test (Q2Queue, 16-core mailbox sim, parity)
+build/test-x280-plane: tests/test_x280_plane.cpp runtime/x280/x280_abi.h runtime/x280/x280_mailbox.h runtime/x280/x280_plane.h | build
+	$(CXX) $(CXXFLAGS) -Iruntime/x280 -o $@ tests/test_x280_plane.cpp $(LDFLAGS)
+
 firmware:
 	$(MAKE) -C $(RUNTIME_DIR) all check
+	$(MAKE) -C runtime/x280 all check
 
 bench:
-	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon
+	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon build/bench-erisc-ring
 
-test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager
+test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane
 	$(MAKE) -C $(RUNTIME_DIR) test
+	$(MAKE) -C runtime/x280 all check
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-kv-engine
 	./build/test-tier-manager
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-spec-engine
+	./build/test-x280-plane
 	python3 tests/test_server.py
 
 clean:

@@ -261,12 +261,75 @@ void BlackholeDevice::write_dram(uint32_t channel, uint64_t offset, const void *
     fence_after_mmio_write();
 }
 
+void BlackholeDevice::read_dram(uint32_t channel, uint64_t offset, void *dst, size_t bytes) {
+    if (channel >= BH_DRAM_CHANNELS || offset + bytes > BH_DRAM_CHANNEL_BYTES) {
+        throw std::runtime_error("DRAM read out of bounds");
+    }
+    fence_before_mmio_read();
+    std::memcpy(dst, impl_->map4 + uint64_t(channel) * kBar4WindowBytes + offset, bytes);
+    fence_after_mmio_read();
+}
+
 void BlackholeDevice::write_tile_l1(size_t tile_idx, uint32_t l1_addr, const void *src, size_t bytes) {
     impl_->write_l1(tile_idx, l1_addr, src, bytes);
 }
 
 void BlackholeDevice::read_tile_l1(size_t tile_idx, uint32_t l1_addr, void *dst, size_t bytes) {
     impl_->read_l1(tile_idx, l1_addr, dst, bytes);
+}
+
+void BlackholeDevice::map_aux_tlb(uint32_t slot, uint32_t noc_coord, uint64_t local_addr) {
+    if (slot >= 9u) {
+        throw std::runtime_error("map_aux_tlb slot out of range (0..8)");
+    }
+    impl_->tlb2m(190u + slot, noc_coord, local_addr);
+}
+
+void BlackholeDevice::write_aux_l1(uint32_t slot, uint32_t l1_addr, const void *src, size_t bytes) {
+    if (slot >= 9u) {
+        throw std::runtime_error("write_aux_l1 slot out of range");
+    }
+    impl_->write_l1(190u + slot, l1_addr, src, bytes);
+}
+
+void BlackholeDevice::read_aux_l1(uint32_t slot, uint32_t l1_addr, void *dst, size_t bytes) {
+    if (slot >= 9u) {
+        throw std::runtime_error("read_aux_l1 slot out of range");
+    }
+    impl_->read_l1(190u + slot, l1_addr, dst, bytes);
+}
+
+void BlackholeDevice::write_aux_l1_u32(uint32_t slot, uint32_t l1_addr, uint32_t val) {
+    if (slot >= 9u) {
+        throw std::runtime_error("write_aux_l1_u32 slot out of range");
+    }
+    impl_->write_l1_u32(190u + slot, l1_addr, val);
+}
+
+uint32_t BlackholeDevice::read_aux_l1_u32(uint32_t slot, uint32_t l1_addr) {
+    if (slot >= 9u) {
+        throw std::runtime_error("read_aux_l1_u32 slot out of range");
+    }
+    return impl_->read_l1_u32(190u + slot, l1_addr);
+}
+
+void BlackholeDevice::write_noc_reg(uint32_t noc_coord, uint32_t reg_addr, uint32_t val) {
+    impl_->write_reg(noc_coord, reg_addr, val);
+}
+
+uint32_t BlackholeDevice::read_noc_reg(uint32_t noc_coord, uint32_t reg_addr) {
+    return impl_->read_reg(noc_coord, reg_addr);
+}
+
+void BlackholeDevice::set_l2cpu_power(bool enable) {
+    tenstorrent_power_state pwr{};
+    pwr.argsz = sizeof(pwr);
+    pwr.validity = TT_POWER_VALIDITY(4, 0);
+    pwr.power_flags = TT_POWER_FLAG_MAX_AI_CLK | TT_POWER_FLAG_MRISC_PHY_WAKEUP | TT_POWER_FLAG_TENSIX_ENABLE |
+                      (enable ? TT_POWER_FLAG_L2CPU_ENABLE : 0u);
+    if (::ioctl(impl_->fd, TENSTORRENT_IOCTL_SET_POWER_STATE, &pwr) != 0) {
+        throw std::runtime_error("TENSTORRENT_IOCTL_SET_POWER_STATE(L2CPU) failed");
+    }
 }
 
 void BlackholeDevice::load_firmware(const uint8_t *fw_bytes, size_t fw_size) {

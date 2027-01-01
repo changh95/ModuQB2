@@ -23,9 +23,22 @@ Measured on **DeepSeek-V4.1-Flash-1214 (748.5B, 40L, 384E top-6 + 1 shared)** ru
 | Configuration | `CORE7` Pass | `CORE7` Decode (`avg / peak`) | `CODE2` Verify-Only | `GSM8K-10` Accuracy | `GSM8K-10` Decode (`avg / peak`) | Peak ASIC Temp |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **M1 Speed (`IQ1_M` hybrid, `bfp4` dense, `--bh-router`, 1214 heat, `L2CPU=0`)** | **7 / 7** | **`114.94 / 150.49 tok/s`** | **`162.2 tok/s`** *(DSpark acc `86.3%`)* | **9 / 10** | **`116.78 / 135.28 tok/s`** | `62.6 °C` |
+| **M3 Speed+Quality (`IQ1_M` hybrid, `kKvFp4`, `--bh-router`, `--price`)** | **7 / 7** | **`110.59 / 138.22 tok/s`** | `147.6 tok/s` | **10 / 10** | **`115.79 / 131.32 tok/s`** | `50.1 °C` |
 | **M1 Quality (`IQ2_XXS` hybrid, `tier1b` `BFP8` dense/head + `BFP4` draft, `--bh-router`)** | **7 / 7** | **`97.52 / 127.09 tok/s`** | `135.9 tok/s` *(gsm8k-006 `146.3`)* | **10 / 10** | **`106.44 / 134.35 tok/s`** | `58.9 °C` |
+| **M3 Lossless `T=0.6` (`IQ2_XXS` `tier1b`, `kKvFp4`, Leviathan `TopKLogits64`, `--price`)** | **7 / 7** | **`99.15 / 126.62 tok/s`** | `135.0 tok/s` *(acc **`93.7%`**)* | 7 / 10 *(T=0.6)* | **`103.26 / 116.49 tok/s`** | `50.1 °C` |
 | **M2 Compressed KV (`IQ2_XXS` `tier1b`, `kKvFp4 288 B/r` + `kKvFp4p 80 B/r`, `3.4×` smaller KV)** | **7 / 7** | **`96.25 / 119.57 tok/s`** | `127.9 tok/s` *(gsm8k-006 **`150.7`**)* | **9 / 10** | **`105.10 / 138.59 tok/s`** | `58.7 °C` |
 | Pre-M1 Baseline (`IQ1_M` hybrid) | **7 / 7** | `94.19 / 132.18 tok/s` | `141.4 tok/s` | 8 / 10 | `97.28 / 118.80 tok/s` | `51.6 °C` |
+
+### Verified M3 400G `ERISC1` Ring & `16× SiFive X280` Gate 0 (`4× Blackhole P300c`)
+
+Measured on `4× Blackhole P300c` (`16` active `ERISC1` cores discovered dynamically `dev 0→1→2→3→0`, `ERISC0` untouched, `1,350 MHz`, peak ASIC **`48.8 °C`**, `0` thermal trips):
+
+| Collective / Bring-Up Check | Payload | Latency | Per-Chip Ring BW | Verification |
+| :--- | :---: | :---: | :---: | :--- |
+| **L1 All-Gather** (`T=1` / `T=6` / `160 KiB`) | `10 / 60 / 160 KiB` | **`2.75 / 4.45 / 8.05 us`** | `11.2 / 41.4 / 61.1 GB/s` | Bit-exact across `4×3` peers |
+| **GDDR6 `STRIPED8` All-Gather** | `1 / 8 / 32 MiB/ch` | `44.7 / 346.6 / 1395.6 us` | **`70.43 / 72.60 / 72.13 GB/s`** | Bit-exact across `4×3×8` channels |
+| **GDDR6 `RS_STRIPED8` Reduce-Scatter** | `4 MiB/shard` | `205.3 us` | **`61.30 GB/s`** | Bit-exact across `4×3×8` channels |
+| **`16× SiFive X280` RVV 1.0 Firmware + Gate 0** | `x280_fw.elf` (`9,096 B`) | `Q2Queue` `119.6 Mops/s` | `14/14` `vrgather.vv` **`LMUL=1`** | `L2CPU_ENABLE` ON→OFF toggle PASS |
 
 ### Verified M2 Long-Context Prefill, NIAH & 3-Tier `*.pfx` Prefix Reuse (`4× Blackhole P300c`)
 
