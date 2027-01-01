@@ -12,16 +12,20 @@
 
 ## Supported Models
 
-| Model | Architecture | Status |
-| :--- | :--- | :---: |
-| **DeepSeek-V4.1-Flash-1214** | 748.5B · 40L MoE (`384E` top-6) · MLA + Engram + DSpark-3 | Supported |
-| **Inkling-2-Mini** | 26.4B · 24L → 48 looped visits (`12L×3`) · `128E` top-8 | Supported |
-| **Mistral 5 Flash (`NemoChonk`)** | 95B · 40L hybrid recurrent + Sparse MQA · `512E` top-10 | In Progress |
-| **GLM-5.4** | 744B · 78L → 106 looped visits (`28L×2`) · MLA + DSA | Roadmap |
-| **Hy4.1-Flash** | 220B · 42L Sparse/SWA MoE · `512E` top-16 + Engram | Roadmap |
-| **K-EXAONE 2.0 / Ling 3.3 Flash / Motif-3 / Qwen3.8-Flash-Next** | Hybrid GQA / Flash MoE / GDN (`LoopGraph` IR) | Roadmap |
+### Ready to Run
 
-Full model specifications live in [docs/ROADMAP.md](docs/ROADMAP.md).
+- [DeepSeek-V4.1-Flash-1214](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+- [Inkling-2-Mini](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+
+### In Progress / Roadmap
+
+- [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) *(In Progress)*
+- [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4)
+- [Hy4.1-flash](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF)
+- [K-EXAONE 2.0](https://huggingface.co/LGAI-EXAONE/K-EXAONE-2.0-750B-A37B)
+- [Ling-3.3-flash](https://huggingface.co/inclusionAI/Ling-3.3-flash)
+- [Motif-3](https://huggingface.co/Motif-Technologies/Motif-3)
+- [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
 
 ---
 
@@ -50,48 +54,33 @@ make test
 
 ## How to Run
 
-### OpenAI & Anthropic Compatible HTTP Server
-
-Launch the standalone HTTP/SSE server (serves `/v1/chat/completions`, `/v1/messages`, `/v1/telemetry`, and `/dashboard`):
+### 1. Download a Model from Hugging Face
 
 ```sh
-python3 engine/server/moduqb2_server.py \
-  --host 0.0.0.0 --port 8080 \
-  --model-name DeepSeek-V4.1-Flash-1214 \
-  --tokenizer /path/to/tokenizer-dir \
-  -- \
-  --pack /path/to/model-gguf-dir \
-  --dspark /path/to/dspark3-mxfp4.gguf \
-  --cache-dir /path/to/nvme-tp4-cache \
-  --expert-mode hybrid \
-  --gsq-opt
+# Quick start: Inkling-2-Mini (~11.4 GB)
+hf download ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF \
+  Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
+  --local-dir ./models/Inkling-2-Mini
+
+# Flagship: DeepSeek-V4.1-Flash-1214 (748.5B MoE + Engram + DSpark drafter)
+hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
+  --include "*IQ1_M*" "*Engram*" "*dspark*" \
+  --local-dir ./models/DeepSeek-V4.1-Flash-1214
 ```
 
-### Direct CLI Inference
-
-Always run silicon workloads alongside the sysfs thermal guard (`< 85 °C` auto-abort):
+### 2. Run the Server
 
 ```sh
-# Start sysfs-only thermal guard
-rm -f /tmp/moduqb2.stop
-python3 tools/thermal_log.py log --out /tmp/thermal.jsonl --abort-c 85 --stop-file /tmp/moduqb2.stop &
-THERM_PID=$!
-
-# Run 4-chip inference
-./build/moduqb2 \
-  --pack /path/to/model-gguf-dir \
-  --dspark /path/to/dspark3-mxfp4.gguf \
-  --cache-dir /path/to/nvme-tp4-cache \
-  --expert-mode hybrid \
-  --gsq-opt \
-  --prompts /path/to/prompts.jsonl \
-  --out /tmp/eval_out.jsonl \
-  --max-new 384
-
-# Stop thermal guard & print summary
-touch /tmp/moduqb2.stop && wait "$THERM_PID"
-python3 tools/thermal_log.py summary /tmp/thermal.jsonl
+python3 tools/serve.py ./models/Inkling-2-Mini
 ```
+
+`tools/serve.py` automatically detects the model and quant build, extracts the tokenizer directly from the GGUF file, enables `dspark*.gguf` if present, caches TP=4 packed weights under `~/.cache/moduqb2`, and runs the `< 85 °C` sysfs thermal guard in the background.
+
+Endpoints exposed on `http://localhost:8080`:
+
+- **OpenAI API**: `POST /v1/chat/completions`
+- **Anthropic API**: `POST /v1/messages`
+- **Live Telemetry Dashboard**: `GET /dashboard`
 
 ---
 
@@ -112,7 +101,7 @@ The topology planner also supports `1× P150a`, `QB2 4× Blackhole`, and `8× Bl
 ### Operational Safety
 
 - Run **one device process at a time** against `/dev/tenstorrent/*`.
-- Always run silicon workloads under `tools/thermal_log.py log --abort-c 85`.
+- Always run silicon workloads under the `< 85 °C` thermal guard (enabled automatically by `tools/serve.py`, or manually via `tools/thermal_log.py log --abort-c 85`).
 - Run `tt-smi -r` when switching between ModuQB2 and another firmware stack. **Never** run `tt-flash` or `tt-smi -glx_reset*`.
 
 ---
