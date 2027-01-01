@@ -98,6 +98,7 @@ public:
     void write_noc_reg(uint32_t noc_coord, uint32_t reg_addr, uint32_t val);
     uint32_t read_noc_reg(uint32_t noc_coord, uint32_t reg_addr);
     void set_l2cpu_power(bool enable);
+    uint64_t exec_m5_cycle_probe(uint32_t mode);
 
     // Run a verified 120-tile mixed-precision MatVec silicon check + bandwidth microbenchmark.
 

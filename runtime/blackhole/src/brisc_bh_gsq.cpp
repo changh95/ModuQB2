@@ -9457,6 +9457,118 @@ static inline uint32_t idx_calc_valid_keys(uint32_t lim_eff, uint32_t my_strips,
     send_done_slot_on(g_noc, g_coord, tile_idx, seq, last_dn);
 }
 
+// M5 Tensix Peak Kernel Cycle-Counter Proof (BH_CMD_M5_CYCLE_PROBE, opt-in diagnostic):
+//   mode 0: 1-word load-store L1 repack (32 KiB x 8 passes)
+//   mode 1: 8-word load-before-store L1 repack (32 KiB x 8 passes)
+//   mode 2: 5-RISC parallel 8-word L1 repack (32 KiB x 8 passes across BRISC+NCRISC+TRISC0/1/2)
+//   mode 3: FPU MVMUL LoFi  (1-phase, 256 tile ops via TTI_REPLAY)
+//   mode 4: FPU MVMUL HiFi2 (2-phase, fidelity_incr=2, 256 tile ops via TTI_REPLAY)
+//   mode 5: FPU MVMUL HiFi4 (4-phase, fidelity_incr=1, 256 tile ops via TTI_REPLAY)
+//   mode 6: SFPU TB1920 ternary scale + RNE BF16 (256 x 64-elem blocks)
+[[gnu::noinline]] static void exec_m5_cycle_probe(uint32_t mode) {
+    constexpr uint32_t kSrc = BH_STAGE_ADDR;
+    constexpr uint32_t kDst = BH_GATHER_ADDR;
+    constexpr uint32_t kWords = 8192u; // 32 KiB
+    constexpr uint32_t kReps = 8u;
+
+    if (mode == 0u) {
+        volatile uint32_t *s = reinterpret_cast<volatile uint32_t *>(kSrc);
+        volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(kDst);
+        for (uint32_t rep = 0u; rep < kReps; ++rep) {
+            for (uint32_t i = 0u; i < kWords; ++i) {
+                d[i] = s[i];
+            }
+        }
+        FENCE_L1();
+        return;
+    }
+    if (mode == 1u) {
+        const uint32_t *__restrict__ s = reinterpret_cast<const uint32_t *>(kSrc);
+        uint32_t *__restrict__ d = reinterpret_cast<uint32_t *>(kDst);
+        for (uint32_t rep = 0u; rep < kReps; ++rep) {
+            for (uint32_t i = 0u; i < kWords; i += 8u) {
+                const uint32_t v0 = s[i + 0u], v1 = s[i + 1u], v2 = s[i + 2u], v3 = s[i + 3u];
+                const uint32_t v4 = s[i + 4u], v5 = s[i + 5u], v6 = s[i + 6u], v7 = s[i + 7u];
+                d[i + 0u] = v0; d[i + 1u] = v1; d[i + 2u] = v2; d[i + 3u] = v3;
+                d[i + 4u] = v4; d[i + 5u] = v5; d[i + 6u] = v6; d[i + 7u] = v7;
+            }
+            __asm__ volatile("" ::: "memory");
+        }
+        FENCE_L1();
+        return;
+    }
+    if (mode == 2u) {
+        // 64 K-tiles x 16 rows x 32 B = 32 KiB per pass across all 5 Tensix RISC-V cores!
+        for (uint32_t rep = 0u; rep < kReps; ++rep) {
+            pack_km_bf16_sync(kSrc, kDst, 64u, 16u, 2048u);
+        }
+        return;
+    }
+    if (mode == 3u || mode == 4u || mode == 5u) {
+        constexpr uint32_t kOps = 256u;
+        TTI_STALLWAIT(STALL_MATH, WAIT_FPU);
+        if (mode == 4u) {
+            // Fast HiFi2 stepping: fidelity_incr=2 skips redundant phases 1 & 3
+            set_addr_mod<4u, AddrMod{.srca_clear = false, .srcb_clear = false, .fidelity_incr = 2u}>();
+        } else {
+            set_addr_mod<4u, AddrMod{.srca_clear = false, .srcb_clear = false, .fidelity_incr = 1u}>();
+        }
+        set_addr_mod<7u, AddrMod{.srca_clear = false, .srcb_clear = false, .fidelity_clear = true}>();
+        // Prime real hardware SrcA + SrcB DVALID once via Unpacker FSM (100% deadlock-free!)
+        set_base_cfg(L1Base::Unpack0, BH_STAGE_ADDR);
+        mvmul_setup_counters(BH_GATHER_ADDR);
+        mvmul_unpack64();
+
+        // Record zero-stall MVMUL tile op in REPLAY slot 0 (cycling Dst rows 0/16/32/48 -> 0 DST hazards!)
+        if (mode == 3u) {
+            // LoFi (1 phase): 1 MVMUL per tile op
+            TTI_REPLAY(0u, 4u, 0u, 1u);
+            TTI_MVMUL(0u, 0u, 7u, 0u);
+            TTI_MVMUL(0u, 0u, 7u, 16u);
+            TTI_MVMUL(0u, 0u, 7u, 32u);
+            TTI_MVMUL(0u, 0u, 7u, 48u);
+            for (uint32_t i = 0u; i < kOps / 4u; ++i) TTI_REPLAY(0u, 4u, 0u, 0u);
+        } else if (mode == 4u) {
+            // HiFi2 (2 phases w/ fidelity_incr=2): 2 MVMULs per tile op
+            TTI_REPLAY(0u, 8u, 0u, 1u);
+            TTI_MVMUL(0u, 0u, 4u, 0u);  TTI_MVMUL(0u, 0u, 7u, 0u);
+            TTI_MVMUL(0u, 0u, 4u, 16u); TTI_MVMUL(0u, 0u, 7u, 16u);
+            TTI_MVMUL(0u, 0u, 4u, 32u); TTI_MVMUL(0u, 0u, 7u, 32u);
+            TTI_MVMUL(0u, 0u, 4u, 48u); TTI_MVMUL(0u, 0u, 7u, 48u);
+            for (uint32_t i = 0u; i < kOps / 4u; ++i) TTI_REPLAY(0u, 8u, 0u, 0u);
+        } else {
+            // HiFi4 (4 phases w/ fidelity_incr=1): 4 MVMULs per tile op
+            TTI_REPLAY(0u, 16u, 0u, 1u);
+            TTI_MVMUL(0u, 0u, 4u, 0u);  TTI_MVMUL(0u, 0u, 4u, 0u);  TTI_MVMUL(0u, 0u, 4u, 0u);  TTI_MVMUL(0u, 0u, 7u, 0u);
+            TTI_MVMUL(0u, 0u, 4u, 16u); TTI_MVMUL(0u, 0u, 4u, 16u); TTI_MVMUL(0u, 0u, 4u, 16u); TTI_MVMUL(0u, 0u, 7u, 16u);
+            TTI_MVMUL(0u, 0u, 4u, 32u); TTI_MVMUL(0u, 0u, 4u, 32u); TTI_MVMUL(0u, 0u, 4u, 32u); TTI_MVMUL(0u, 0u, 7u, 32u);
+            TTI_MVMUL(0u, 0u, 4u, 48u); TTI_MVMUL(0u, 0u, 4u, 48u); TTI_MVMUL(0u, 0u, 4u, 48u); TTI_MVMUL(0u, 0u, 7u, 48u);
+            for (uint32_t i = 0u; i < kOps / 4u; ++i) TTI_REPLAY(0u, 16u, 0u, 0u);
+        }
+        TTI_MVMUL(3u, 0u, 7u, 0u); // Cleanly release SrcA + SrcB DVALID back to Unpacker
+        TTI_STALLWAIT(STALL_THCON, WAIT_FPU);
+        mvmul_reset_state();
+        // Restore standard AddrMod 4 & 7 and invalidate replay cache
+        set_addr_mod<4u, AddrMod{.srca_clear = true, .srcb_clear = true, .fidelity_incr = 1u}>();
+        set_addr_mod<7u, AddrMod{.srca_clear = true, .srcb_clear = true, .fidelity_clear = true}>();
+        g_replay_mode = 0u;
+        return;
+    }
+    if (mode == 6u) {
+        TTI_STALLWAIT(STALL_SFPU, WAIT_SFPU);
+        TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 15u);
+            sfpu_tb1920_ternary_scale();
+            sfpu_tb1920_ternary_scale();
+            sfpu_tb1920_ternary_scale();
+            sfpu_tb1920_ternary_scale();
+        }
+        TTI_STALLWAIT(STALL_THCON, WAIT_SFPU);
+        return;
+    }
+}
+
 extern "C" void brisc_main() {
     hw_init();
     PHYS_WR32(BH_ERROR_ADDR, 0u);
@@ -9497,6 +9609,8 @@ extern "C" void brisc_main() {
                 exec_stream_wo_chain_master(go, n_tiles);
             } else if (cmd == BH_CMD_SPARSE_ATTN && tile_idx == 0u) {
                 exec_sparse_attn_master(go, n_tiles);
+            } else if (cmd == BH_CMD_M5_CYCLE_PROBE && tile_idx == 0u) {
+                exec_m5_cycle_probe(arg0);
             } else if (cmd == BH_CMD_MATVEC_RUNS) {
                 const uint32_t count = PHYS_RD32(BH_RUN_COUNT_ADDR);
                 const BhGsqRun *runs = reinterpret_cast<const BhGsqRun *>(BH_RUN_TABLE_ADDR);

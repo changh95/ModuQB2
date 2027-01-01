@@ -332,6 +332,24 @@ void BlackholeDevice::set_l2cpu_power(bool enable) {
     }
 }
 
+uint64_t BlackholeDevice::exec_m5_cycle_probe(uint32_t mode) {
+    const uint32_t seq = ++impl_->fast_seq;
+    impl_->write_l1_u32(0u, BH_ERROR_ADDR, 0u);
+    impl_->write_l1_u32(0u, BH_CMD_ADDR, BH_CMD_M5_CYCLE_PROBE);
+    impl_->write_l1_u32(0u, BH_ARG0_ADDR, mode);
+    impl_->write_l1_u32(0u, BH_ARG1_ADDR, 0u);
+    impl_->write_l1_u32(0u, BH_GO_ADDR, seq);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (impl_->read_l1_u32(0u, BH_SENTINEL_ADDR) != seq) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error("exec_m5_cycle_probe timeout mode=" + std::to_string(mode));
+        }
+    }
+    const uint32_t lo = impl_->read_l1_u32(0u, BH_CYCLES_LO_ADDR);
+    const uint32_t hi = impl_->read_l1_u32(0u, BH_CYCLES_HI_ADDR);
+    return (uint64_t(hi) << 32) | uint64_t(lo);
+}
+
 void BlackholeDevice::load_firmware(const uint8_t *fw_bytes, size_t fw_size) {
     for (size_t t = 0; t < coords_.size(); ++t) {
         impl_->write_reg(coords_[t], kSoftResetAddr, kAllRiscvReset);

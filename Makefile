@@ -47,7 +47,7 @@ DEPS := $(RUNTIME_OBJS:.o=.d) $(ENGINE_OBJS:.o=.d)
 
 .PHONY: all firmware bench test clean
 
-all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv
+all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv build/test-gsq-rco-v2
 
 build:
 	mkdir -p $@
@@ -115,6 +115,10 @@ build/test-loop-graph: tests/test_loop_graph.cpp engine/models/model_spec.h engi
 build/test-m4-kv: tests/test_m4_kv.cpp engine/kv/optr_kv.h engine/kv/loop_vq.h engine/kv/kv_fp4.h engine/host/cpu_simd.h | build
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_m4_kv.cpp $(LDFLAGS)
 
+# Device-free M5.1 Blackhole-Native GSQ-RCO v2 unit test & bake-off (H32, LDLQ, TB1920, Asym RCO, MXFP4 Along-K)
+build/test-gsq-rco-v2: tests/test_gsq_rco_v2.cpp engine/quant/gsq_rco_v2.h engine/quant/quant_api.h build/bh_gsq_quant.o | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_gsq_rco_v2.cpp build/bh_gsq_quant.o $(LDFLAGS)
+
 # Wave 4A Inkling-2-Mini (26.4B, 24L->48 visits 12L x 3 Looped) 4-chip Blackhole silicon runner
 build/bench-inkling2-silicon: tests/bench_inkling2_silicon.cpp engine/models/inkling2_adapter.h engine/models/loop_graph.h engine/models/roster_specs.h engine/kv/loop_vq.h $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(FW_INC) | build
 	$(CXX) $(CXXFLAGS) -o $@ tests/bench_inkling2_silicon.cpp $(RUNTIME_OBJS) $(ENGINE_OBJS) $(GGML_LIBS) $(LDFLAGS)
@@ -124,9 +128,9 @@ firmware:
 	$(MAKE) -C runtime/x280 all check
 
 bench:
-	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon build/bench-erisc-ring
+	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon build/bench-erisc-ring build/bench-m5-cycles
 
-test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv
+test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/test-spec-engine build/test-x280-plane build/test-loop-graph build/test-m4-kv build/test-gsq-rco-v2
 	$(MAKE) -C $(RUNTIME_DIR) test
 	$(MAKE) -C runtime/x280 all check
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
@@ -136,6 +140,7 @@ test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager build/tes
 	./build/test-x280-plane
 	./build/test-loop-graph
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-m4-kv
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-gsq-rco-v2
 	python3 tests/test_server.py
 
 clean:

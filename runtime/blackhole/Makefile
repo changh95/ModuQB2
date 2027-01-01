@@ -61,6 +61,9 @@ build/bench-m5-silicon: tests/bench_m5_silicon.cpp src/bh_gsq_quant.cpp src/bh_g
 build/bench-erisc-ring: tests/bench_erisc_ring.cpp src/bh_erisc_ring.cpp src/bh_erisc_ring.h src/bh_gsq_device.cpp src/bh_gsq_quant.cpp erisc/qb2_eth.h build/erisc_qb2.inc | build
 	$(HOST_CXX) $(HOST_FLAGS) -Ierisc -o $@ tests/bench_erisc_ring.cpp src/bh_erisc_ring.cpp src/bh_gsq_device.cpp src/bh_gsq_quant.cpp -lpthread
 
+build/bench-m5-cycles: tests/bench_m5_cycles.cpp src/bh_gsq_device.cpp src/bh_gsq_quant.cpp src/bh_gsq_abi.h build/brisc_bh_gsq.inc | build
+	$(HOST_CXX) $(HOST_FLAGS) -o $@ tests/bench_m5_cycles.cpp src/bh_gsq_device.cpp src/bh_gsq_quant.cpp -lpthread
+
 check: build/brisc_bh_gsq.elf build/brisc_bh_gsq.bin build/erisc_qb2.elf build/erisc_qb2.bin
 	@echo "=== ELF size & forbidden FP instruction audit (zero fdiv.s/fsqrt.s/fcvt.w.s.*rtz) ==="
 	size build/brisc_bh_gsq.elf build/erisc_qb2.elf || ls -lh build/brisc_bh_gsq.bin build/erisc_qb2.bin

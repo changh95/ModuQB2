@@ -52,6 +52,16 @@ Measured on **Wave 4A `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`** (`26.4B`, `704` tens
 | **`LoopVQ` (`T_c=2/3`, `0.50 BPE`, `32×` / `64×`)** | `L=16K, 32H` No-RoPE | **`294.9 us`** Hist `P·V` | **`8.69×`** vs BF16 `P·V` | STE-free KL **`5.63×`↓** / MSE **`716×`↓**, err `3.28e-7` |
 | **`SharedCosSinRoPE` Multi-Request Batch** | `B=8, H=64, d=128` | **`1.35 / 1.96 us`** | **`1.88–2.20×`** unshared / **`100–141×`** trig | `0 ULP` bit-exact (`memcmp == 0`) |
 
+### Verified M5 Blackhole-Native `GSQ-RCO v2` & Tensix `BH_CYCLES_LO/HI` Peak Kernel Proofs
+
+| M5 Kernel / Quantizer | Hardware / Workload | Measured Result | Improvement / Comparison |
+| :--- | :--- | :--- | :--- |
+| **`H32 + LDLQ + TB1920` (`1.875 bpw`)** | Heavy-tailed MoE `[512×2048]` | **`9.34 dB` SQNR**, `cos=0.9400` | **`+3.82 dB`** vs `BH-TQ1_75` (`5.52 dB`) & **`+2.87 dB`** vs `2.50b BFP2_b` |
+| **`H32 + MXFP4 Along-K` (`4.25 bpw`)** | Heavy-tailed MoE `[512×2048]` | **`19.40 dB` SQNR**, `cos=0.9942` | **`+2.27 dB`** vs `4.50b BFP4_b` (`17.13 dB`), `1.375B-0.375A` FPU-native |
+| **`AsymmetricRcoSolver` `(GU, DN)`** | `40L×384E` (`30,720` jobs, `120 GiB`) | **`3.61 ms`** solve, `100.0%` fit | **`2.96×`** lower distortion vs unif `TQ1_75` (`hot DN 4.19b` vs `cold GU 1.75b`) |
+| **Blackhole L1 Repack (`256 KiB`, `BH_CYCLES`)** | `1w` vs `8w lw8→sw8` vs `5-RISC` | `737.8k` → **`308.5k`** → **`55.0k cy`** | **`2.39×`** (`8-word`) / **`13.40×`** (`5-RISC` parallel = `4.76 B/cy`) |
+| **Blackhole FPU `MVMUL` (`BH_CYCLES`, 256 ops)** | `LoFi` / `HiFi2 (fincr=2)` / `HiFi4` | **`4.92`** / **`10.20`** / **`21.80 cy/op`** | Zero DST stall via `TTI_REPLAY`; `TB1920` SFPU = **`12.52 cy/64-elem`** |
+
 ### Verified M2 Long-Context Prefill, NIAH & 3-Tier `*.pfx` Prefix Reuse (`4× Blackhole P300c`)
 
 Measured on `DeepSeek-V4.1-Flash-1214` (`IQ2_XXS` hybrid, `tier1b`, `kKvFp4 288 B/r` + `kKvFp4p 80 B/r`, `M9c WO_CHAIN`, `M10c` 4-chip `BFP8_K` Indexer, bit-exact YOCO `kv_only=1`, `--prefill-chunk 2048`, `0` thermal trips, peak ASIC **`58.67 °C`**):

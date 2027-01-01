@@ -161,3 +161,13 @@ def sfpu_recip_16():
     c = sfpmad(d, r, sfploadi(0x40000000), negate_product=True)
     r = sfpmul(r, c)
     sfpstore(r, 2)
+
+# M5 GSQ-RCO v2 TB1920 (1.875 bpw) SFPU ternary-scale + RNE BF16 rounding (64 elems = 4 Dst rows):
+# Dst rows 0..3 hold unpacked ternary {-1,0,+1} FP32 values; Dst rows 64..67 hold broadcast per-block scales.
+# Multiplies in-Dst and advances Dst RWC by 4 rows (addrmod=1) for direct Packer-SFPU chaining.
+@sfpu()
+def sfpu_tb1920_ternary_scale():
+    w0 = sfpmul(sfpload(0), sfpload(64))
+    sfpstore(sfpround(w0, fmt="bf16", rounding="nearest"), 0)
+    w1 = sfpmul(sfpload(2), sfpload(66))
+    sfpstore(sfpround(w1, fmt="bf16", rounding="nearest"), 2, addrmod=1)

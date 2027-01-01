@@ -193,6 +193,7 @@
 #define BH_CMD_INDEX_TOPK       10u // M9a fused 120-tile ReLU(Q*K^T)*W + exact 2-pass radix Top-K on GDDR6 keys
 #define BH_CMD_STREAM_WO_CHAIN  11u // M9c fused on-chip 2x wo_a -> pack_km -> K-sharded wo_b streaming chain
 #define BH_CMD_SPARSE_ATTN      12u // M10b 120-tile token-parallel 16-head Flash Sparse Attention (HD=512, K=V)
+#define BH_CMD_M5_CYCLE_PROBE   13u // M5 Tensix cycle-counter proof (1w/8w/5-core L1 repack, LoFi/HiFi2/HiFi4 FPU, TB1920 SFPU)
 
 // Slave broadcast trigger opcodes encoded in BH_SLAVE_RUN_ADDR high bits (normal run_idx < 2048)
 #define BH_SLAVE_OP_RUN_FAST     0u
