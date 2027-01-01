@@ -22,9 +22,22 @@ Measured on **DeepSeek-V4.1-Flash-1214 (748.5B, 40L, 384E top-6 + 1 shared)** ru
 
 | Configuration | `CORE7` Pass | `CORE7` Decode (`avg / peak`) | `CODE2` Verify-Only | `GSM8K-10` Accuracy | `GSM8K-10` Decode (`avg / peak`) | Peak ASIC Temp |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **M1 Flagship (`IQ1_M` hybrid, `--bh-router`, K-shard `wo_b`/`fc`, fused mHC, 1214 heat, `L2CPU=0`)** | **7 / 7** | **`114.94 / 150.49 tok/s`** | **`162.2 tok/s`** *(DSpark acc `86.3%`)* | **9 / 10** | **`116.78 / 135.28 tok/s`** | `62.6 °C` |
-| Baseline (`IQ1_M` hybrid, pre-M1) | **7 / 7** | `94.19 / 132.18 tok/s` | `141.4 tok/s` | 8 / 10 | `97.28 / 118.80 tok/s` | `51.6 °C` |
-| Baseline (`IQ2_XXS` hybrid `--gsq-opt`, pre-M1) | **7 / 7** | `80.57 / 121.80 tok/s` | `148.5 tok/s` *(DSpark acc `87.7%`)* | 6 / 10 strict-384 *(9/10 CoT)* | `93.23 / 115.71 tok/s` | `58.7 °C` |
+| **M1 Speed (`IQ1_M` hybrid, `bfp4` dense, `--bh-router`, 1214 heat, `L2CPU=0`)** | **7 / 7** | **`114.94 / 150.49 tok/s`** | **`162.2 tok/s`** *(DSpark acc `86.3%`)* | **9 / 10** | **`116.78 / 135.28 tok/s`** | `62.6 °C` |
+| **M1 Quality (`IQ2_XXS` hybrid, `tier1b` `BFP8` dense/head + `BFP4` draft, `--bh-router`)** | **7 / 7** | **`97.52 / 127.09 tok/s`** | `135.9 tok/s` *(gsm8k-006 `146.3`)* | **10 / 10** | **`106.44 / 134.35 tok/s`** | `58.9 °C` |
+| **M2 Compressed KV (`IQ2_XXS` `tier1b`, `kKvFp4 288 B/r` + `kKvFp4p 80 B/r`, `3.4×` smaller KV)** | **7 / 7** | **`96.25 / 119.57 tok/s`** | `127.9 tok/s` *(gsm8k-006 **`150.7`**)* | **9 / 10** | **`105.10 / 138.59 tok/s`** | `58.7 °C` |
+| Pre-M1 Baseline (`IQ1_M` hybrid) | **7 / 7** | `94.19 / 132.18 tok/s` | `141.4 tok/s` | 8 / 10 | `97.28 / 118.80 tok/s` | `51.6 °C` |
+
+### Verified M2 Long-Context Prefill, NIAH & 3-Tier `*.pfx` Prefix Reuse (`4× Blackhole P300c`)
+
+Measured on `DeepSeek-V4.1-Flash-1214` (`IQ2_XXS` hybrid, `tier1b`, `kKvFp4 288 B/r` + `kKvFp4p 80 B/r`, `M9c WO_CHAIN`, `M10c` 4-chip `BFP8_K` Indexer, bit-exact YOCO `kv_only=1`, `--prefill-chunk 2048`, `0` thermal trips, peak ASIC **`58.67 °C`**):
+
+| Test | Context | Prefill Time / Speed | Decode Speed | Verification Result |
+| :--- | :---: | :---: | :---: | :--- |
+| **4K NIAH (no YOCO skip)** | `4,096` | `22.45 s` (`182.5 tok/s`) | `61.67 tok/s` | Exact needle `QB2-ALPHA-7391` (`eos=1`) |
+| **4K NIAH (YOCO `kv_only=1`)** | `4,096` | **`18.17 s` (`225.4 tok/s`, `1.24×`)** | `60.36 tok/s` | **100% bit-exact** token-ID match vs no-YOCO (`QB2-ALPHA-7391`) |
+| **16K NIAH (`M10c` 4-chip `BFP8_K`)** | `16,384` | **`49.58 s` (`330.5 tok/s`)** | **`78.80 tok/s`** *(95.8 verify)* | Exact needle `QB2-SIGMA-4829` (`eos=1`, `cpu_idx=4.84 ms`) |
+| **32K NIAH (`M10c` 4-chip `BFP8_K`)** | `32,768` | **`92.72 s` (`353.4 tok/s`)** | `48.65 tok/s` *(58.9 verify)* | Exact needle `QB2-OMEGA-9156` (`eos=1`, `cpu_idx=6.10 ms`) |
+| **`--serve SAVE/RESTORE *.pfx`** | `4,105` | **`123.7 ms` (`147×` vs cold)** | **`90.0 tok/s`** | `4,105/4,105` tokens reused bit-exactly across `RESET` (`QB2-ALPHA-7391`) |
 
 ---
 

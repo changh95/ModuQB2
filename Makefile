@@ -47,7 +47,7 @@ DEPS := $(RUNTIME_OBJS:.o=.d) $(ENGINE_OBJS:.o=.d)
 
 .PHONY: all firmware bench test clean
 
-all: build/moduqb2 build/test-cpu-simd
+all: build/moduqb2 build/test-cpu-simd build/test-kv-engine build/test-tier-manager
 
 build:
 	mkdir -p $@
@@ -91,15 +91,25 @@ build/moduqb2: engine/main.cpp $(ENGINE_HDRS) $(RUNTIME_OBJS) $(ENGINE_OBJS) $(G
 build/test-cpu-simd: tests/test_cpu_simd.cpp engine/host/cpu_simd.h | build
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_cpu_simd.cpp $(LDFLAGS)
 
+# Device-free unified kv-engine unit test & AVX-512 microbenchmark (kKvFp4, TaSQ-VQ8, PQ4 FastScan, PrefixStore)
+build/test-kv-engine: tests/test_kv_engine.cpp engine/kv/kv_fp4.h engine/kv/tasq_indexer.h engine/kv/pq_cold_index.h engine/kv/prefix_store.h build/bh_gsq_quant.o | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_kv_engine.cpp build/bh_gsq_quant.o $(LDFLAGS)
+
+# Device-free 3-tier expert residency & thermal pacer unit test (read-only sysfs probe)
+build/test-tier-manager: tests/test_tier_manager.cpp engine/host/tier_manager.h engine/host/thermal_pacer.h | build
+	$(CXX) $(CXXFLAGS) -o $@ tests/test_tier_manager.cpp $(LDFLAGS)
+
 firmware:
 	$(MAKE) -C $(RUNTIME_DIR) all check
 
 bench:
 	$(MAKE) -C $(RUNTIME_DIR) build/bench-m5-silicon
 
-test: build/test-cpu-simd
+test: build/test-cpu-simd build/test-kv-engine build/test-tier-manager
 	$(MAKE) -C $(RUNTIME_DIR) test
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
+	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-kv-engine
+	./build/test-tier-manager
 	python3 tests/test_server.py
 
 clean:

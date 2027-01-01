@@ -97,7 +97,8 @@ static inline void f32_to_bf16_avx512(const float *__restrict__ src, uint16_t *_
 static inline void bf16_to_f32_avx512(const uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
     size_t i = 0;
 #if defined(__AVX512F__)
-    for (; i + 16 <= n; i += 16) {
+    const size_t vec_n = n & ~size_t(15u);
+    for (; i < vec_n; i += 16) {
         __m256i h = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
         __m512i u = _mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16);
         _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(u));

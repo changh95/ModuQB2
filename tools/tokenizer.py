@@ -133,7 +133,14 @@ class BpeDecoder:
         # Every special token is also emitted literally (never GPT-2 byte-decoded).
         self.literal_ids.update(self.special_ids)
         self._special_tokens_sorted: list[str] = sorted(
-            (self.id_to_token[i] for i in self.special_ids if i < len(self.id_to_token) and self.id_to_token[i]),
+            (
+                self.id_to_token[i]
+                for i in self.literal_ids
+                if i < len(self.id_to_token)
+                and self.id_to_token[i]
+                and self.id_to_token[i].startswith("<")
+                and self.id_to_token[i].endswith(">")
+            ),
             key=len,
             reverse=True,
         )

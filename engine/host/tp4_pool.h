@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace moduqb2 {
@@ -384,22 +385,28 @@ public:
                 ent[1].out_byte_offset = T * kOutGrp * 2u;
                 devs_[c]->exec_run_ring_bf16(sc_in_[c].data(), uint32_t(need_in * 2u), ent, 2u,
                                              sc_out_[c].data(), uint32_t(size_t(2u) * T * kOutGrp * 2u));
+                // Interleave chip c's [wo_a0(t), wo_a1(t)] -> sc_mid_[c][t][0..2047] in local L1 cache
+                for (uint32_t t = 0; t < T; ++t) {
+                    uint16_t *md = sc_mid_[c].data() + size_t(t) * kMidK;
+                    std::memcpy(md, sc_out_[c].data() + size_t(t) * kOutGrp, kOutGrp * 2u);
+                    std::memcpy(md + kOutGrp, sc_out_[c].data() + size_t(T + t) * kOutGrp, kOutGrp * 2u);
+                }
+                devs_[c]->exec_run_batch_bf16(run_wob, sc_mid_[c].data(), kMidK, sc_out_[c].data(), kDim, T);
+            } else if (T >= 16u) {
+                // M9c: Fused on-chip 2x wo_a -> 5-core pack_km -> K-sharded wo_b streaming chain (0 oa PCIe bounce!)
+                devs_[c]->exec_stream_wo_chain_bf16(run_a0, run_a1, run_wob,
+                                                    sc_in_[c].data(), sc_in_[c].data() + size_t(T) * kInGrp,
+                                                    kInGrp, kOutGrp, sc_out_[c].data(), kDim, T);
             } else {
                 devs_[c]->exec_run_batch_bf16_stream(run_a0, sc_in_[c].data(), kInGrp, sc_out_[c].data(), kOutGrp, T);
                 devs_[c]->exec_run_batch_bf16_stream(run_a1, sc_in_[c].data() + size_t(T) * kInGrp, kInGrp,
                                                      sc_out_[c].data() + size_t(T) * kOutGrp, kOutGrp, T);
-            }
-            // Interleave chip c's [wo_a0(t), wo_a1(t)] -> sc_mid_[c][t][0..2047] in local L1 cache
-            for (uint32_t t = 0; t < T; ++t) {
-                uint16_t *md = sc_mid_[c].data() + size_t(t) * kMidK;
-                std::memcpy(md, sc_out_[c].data() + size_t(t) * kOutGrp, kOutGrp * 2u);
-                std::memcpy(md + kOutGrp, sc_out_[c].data() + size_t(T + t) * kOutGrp, kOutGrp * 2u);
-            }
-            // K-sharded wo_b (5120 x 2048/ch) -> partial [T][5120] in sc_out_[c]
-            if (T <= 24u) {
+                for (uint32_t t = 0; t < T; ++t) {
+                    uint16_t *md = sc_mid_[c].data() + size_t(t) * kMidK;
+                    std::memcpy(md, sc_out_[c].data() + size_t(t) * kOutGrp, kOutGrp * 2u);
+                    std::memcpy(md + kOutGrp, sc_out_[c].data() + size_t(T + t) * kOutGrp, kOutGrp * 2u);
+                }
                 devs_[c]->exec_run_batch_bf16(run_wob, sc_mid_[c].data(), kMidK, sc_out_[c].data(), kDim, T);
-            } else {
-                devs_[c]->exec_run_batch_bf16_stream(run_wob, sc_mid_[c].data(), kMidK, sc_out_[c].data(), kDim, T);
             }
         });
         allreduce4_bf16_to_f32_avx512(sc_out_[0].data(), sc_out_[1].data(), sc_out_[2].data(), sc_out_[3].data(),
@@ -552,11 +559,89 @@ public:
         }
     }
 
+    // M10c: 4-chip 480-tile BFP8_K Indexer Top-K (73 TFLOP/s, 26x faster than Zen 5 on long context!)
+    // Maintains persistent per-owner host BFP8 shadows (L2/8/14/20 -> O(new_rows) incremental packing!)
+    // and tracks GDDR6 kPrefillScratchBase residency so L24/28/32/36 reuse L20's GDDR6 keys with 0 PCIe DMA!
+    void reset_index_shadow() {
+        idx_shadows_.clear();
+        idx_dram_owner_ = 0xFFFFFFFFu;
+        idx_dram_len_ = 0u;
+        idx_dram_seq_tag_ = 0u;
+        idx_dram_stride_ = 0u;
+        idx_dram_valid_ = false;
+    }
+
+    void exec_index_topk_fp4p_tp4(uint32_t owner_layer, uint64_t seq_tag,
+                                  const uint8_t *k_fp4p, uint32_t k_len_total,
+                                  const uint16_t *q_bf16, const float *w_f32, const int32_t *q_lims,
+                                  uint32_t num_q, uint32_t topk_k,
+                                  uint32_t *sel_out, uint32_t *nsel_out) {
+        if (num_q == 0u || k_len_total == 0u) return;
+        auto &sh = idx_shadows_[owner_layer];
+        const bool same_shadow = (sh.initialized && sh.seq_tag == seq_tag && sh.len <= k_len_total);
+        const uint32_t k_start = same_shadow ? sh.len : 0u;
+        if (!same_shadow) {
+            for (uint32_t c = 0; c < kChips; ++c) sh.chips[c].reset(c, kChips, 120u, true);
+            sh.seq_tag = seq_tag;
+            sh.len = 0u;
+            sh.initialized = true;
+        }
+        const bool dram_hit = (idx_dram_valid_ && idx_dram_owner_ == owner_layer &&
+                               idx_dram_seq_tag_ == seq_tag && idx_dram_len_ == k_len_total &&
+                               k_start == k_len_total && idx_dram_stride_ != 0u);
+        const size_t need_pairs = size_t(num_q) * topk_k;
+        for (uint32_t c = 0; c < kChips; ++c) {
+            if (idx_pairs_[c].size() < need_pairs) idx_pairs_[c].resize(need_pairs);
+        }
+        uint32_t used_stride = idx_dram_stride_;
+        pool_.run([&](uint32_t c) {
+            if (k_start < k_len_total) {
+                bh_gsq::pack_index_keys_fp4p_bfp8_chip(k_fp4p, k_start, k_len_total, c, kChips, 120u, sh.chips[c]);
+            }
+            const uint32_t stride = dram_hit
+                ? idx_dram_stride_
+                : devs_[c]->upload_index_keys_bf16(kPrefillScratchBase, kPrefillScratchBytes, sh.chips[c]);
+            if (c == 0u) used_stride = stride;
+            devs_[c]->exec_index_topk(kPrefillScratchBase, stride, q_bf16, nullptr, w_f32, BH_IDX_HEADS, q_lims,
+                                      num_q, k_len_total, c, kChips, topk_k, idx_pairs_[c].data(), false);
+        });
+        sh.len = k_len_total;
+        idx_dram_owner_ = owner_layer;
+        idx_dram_len_ = k_len_total;
+        idx_dram_seq_tag_ = seq_tag;
+        idx_dram_stride_ = used_stride;
+        idx_dram_valid_ = (used_stride != 0u);
+
+        // Merge 4 chips' top-K lists per query -> ascending row IDs
+        #pragma omp parallel for schedule(static) if (num_q >= 4u)
+        for (uint32_t q = 0; q < num_q; ++q) {
+            BhIndexPair merged[4u * BH_IDX_MAX_TOPK];
+            uint32_t n_valid = 0u;
+            for (uint32_t c = 0; c < kChips; ++c) {
+                const BhIndexPair *cp = idx_pairs_[c].data() + size_t(q) * topk_k;
+                for (uint32_t i = 0; i < topk_k; ++i) {
+                    if (cp[i].idx >= 0) merged[n_valid++] = cp[i];
+                }
+            }
+            const uint32_t take = std::min(topk_k, n_valid);
+            if (take < n_valid) {
+                std::nth_element(merged, merged + take, merged + n_valid, [](const BhIndexPair &a, const BhIndexPair &b) {
+                    return (a.score > b.score) || (a.score == b.score && a.idx < b.idx);
+                });
+            }
+            uint32_t *dst = sel_out + size_t(q) * topk_k;
+            for (uint32_t i = 0; i < take; ++i) dst[i] = uint32_t(merged[i].idx);
+            std::sort(dst, dst + take);
+            nsel_out[q] = take;
+        }
+    }
+
     // M10a GDDR6-resident Prefill MoE across 4 chips + 4-way AVX-512 AllReduce (T <= 4096, zero-malloc scratch)
     void exec_prefill_moe_tp4(const uint16_t *x_bf16, uint32_t T,
                               const BhPrefillMoeEntry *entries, uint32_t num_entries,
                               const uint16_t *tok_ids, const float *weights, uint32_t total_pairs,
                               float *y_f32_out, float swiglu_lim) {
+        idx_dram_valid_ = false; // kPrefillScratchBase is shared with M10c indexer keys
         const size_t need = size_t(T) * kDim;
         for (uint32_t c = 0; c < kChips; ++c) if (pf_partials_[c].size() < need) pf_partials_[c].resize(need);
         pool_.run([&](uint32_t c) {
@@ -575,9 +660,23 @@ public:
     }
 
 private:
+    struct OwnerIndexShadow {
+        std::array<bh_gsq::BhIndexKeyShadow, kChips> chips{};
+        uint64_t seq_tag = 0u;
+        uint32_t len = 0u;
+        bool initialized = false;
+    };
+
     ChipPool4 pool_;
     std::array<std::unique_ptr<bh_gsq::BlackholeDevice>, kChips> devs_;
     std::array<std::vector<uint16_t>, kChips> sc_in_, sc_mid_, sc_out_, sc_head_, pf_partials_;
+    std::unordered_map<uint32_t, OwnerIndexShadow> idx_shadows_;
+    std::array<std::vector<BhIndexPair>, kChips> idx_pairs_{};
+    uint32_t idx_dram_owner_ = 0xFFFFFFFFu;
+    uint32_t idx_dram_len_ = 0u;
+    uint64_t idx_dram_seq_tag_ = 0u;
+    uint32_t idx_dram_stride_ = 0u;
+    bool idx_dram_valid_ = false;
     std::array<bh_gsq::ExpertPoolLayout, kChips> hot_pools_{};
     std::array<bh_gsq::ExpertPoolLayout, kChips> cold_pools_{};
     BhGsqCodebook iq3_cb_{};

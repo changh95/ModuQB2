@@ -33,8 +33,13 @@ static void print_usage() {
                  "  --bh-router             Run all 43 routers in BFP8_b on 4x Blackhole for T <= 256\n"
                  "  --gsq-opt               Enable Lloyd-optimal GSQ exponent search on expert packing\n"
                  "  --cpu-quant f32|q8      Host CPU mHC/router precision (default q8 AVX-512 VNNI)\n"
+                 "  --kv-fmt fp4|bf16       Compressed KV format (default fp4: kKvFp4 288 B/r + kKvFp4p 80 B/r)\n"
+                 "  --bh-idx-thresh N       M10c 4x Blackhole BFP8_K indexer threshold (default 4096; 0=CPU)\n"
+                 "  --no-yoco-skip          Disable bit-exact YOCO L20b..39 kv_only=1 prefill skip\n"
+                 "  --prefix-dir DIR        Persistent NVMe *.pfx prefix cache tier directory\n"
+                 "  --no-thermal-pace       Disable dynamic tt_aiclk/temp prefill pacing\n"
                  "  --max-ctx N             Max context length up to 1048576 (Host RAM KV, default 65536)\n"
-                 "  --prefill-chunk N       Prefill chunk size (default 512)\n"
+                 "  --prefill-chunk N       Prefill chunk size 16..4096 (default 512)\n"
                  "  --dspark-block N        DSpark draft block size 1..5 (default 5)\n"
                  "  --dspark-conf F         DSpark confidence threshold (default 0.50)\n"
                  "  --no-suffix             Disable verbatim suffix lookahead\n"
@@ -65,6 +70,26 @@ static int run_serve(Ds41Tp4Engine &eng) {
         } else if (cmd == "RESET") {
             eng.reset_kv();
             std::fprintf(stdout, "OK\n");
+            std::fflush(stdout);
+        } else if (cmd == "SAVE") {
+            std::string path;
+            iss >> path;
+            uint32_t n_toks = 0u;
+            if (!path.empty() && eng.save_session_pfx(path, &n_toks)) {
+                std::fprintf(stdout, "OK %u\n", n_toks);
+            } else {
+                std::fprintf(stdout, "ERR save_failed\n");
+            }
+            std::fflush(stdout);
+        } else if (cmd == "RESTORE") {
+            std::string path;
+            iss >> path;
+            uint32_t n_toks = 0u;
+            if (!path.empty() && eng.restore_session_pfx(path, &n_toks)) {
+                std::fprintf(stdout, "OK %u\n", n_toks);
+            } else {
+                std::fprintf(stdout, "ERR restore_failed\n");
+            }
             std::fflush(stdout);
         } else if (cmd == "GEN") {
             uint32_t max_new = 128u;
@@ -152,7 +177,16 @@ int main(int argc, char **argv) {
         else if (a == "--cpu-quant" && hv) {
             const std::string q = argv[++i];
             opt.cpu_quant_f32 = (q == "f32");
-        } else if (a == "--max-ctx" && hv) opt.max_ctx = uint32_t(std::stoul(argv[++i]));
+        } else if (a == "--kv-fmt" && hv) {
+            const std::string f = argv[++i];
+            if (f == "fp4") opt.kv_fp4 = true;
+            else if (f == "bf16") opt.kv_fp4 = false;
+            else { std::fprintf(stderr, "Unknown --kv-fmt: %s\n", f.c_str()); return 1; }
+        } else if (a == "--bh-idx-thresh" && hv) opt.bh_idx_thresh = uint32_t(std::stoul(argv[++i]));
+        else if (a == "--no-yoco-skip") opt.yoco_kv_only = false;
+        else if (a == "--prefix-dir" && hv) opt.prefix_dir = argv[++i];
+        else if (a == "--no-thermal-pace") opt.thermal_pace = false;
+        else if (a == "--max-ctx" && hv) opt.max_ctx = uint32_t(std::stoul(argv[++i]));
         else if (a == "--prefill-chunk" && hv) opt.prefill_chunk = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dspark-block" && hv) opt.dspark_block = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dspark-conf" && hv) opt.dspark_conf = std::stof(argv[++i]);
