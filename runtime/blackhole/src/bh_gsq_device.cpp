@@ -150,8 +150,10 @@ BlackholeDevice::BlackholeDevice(uint32_t device_id) : id_(device_id), impl_(std
     tenstorrent_power_state pwr{};
     pwr.argsz = sizeof(pwr);
     pwr.validity = TT_POWER_VALIDITY(4, 0);
-    pwr.power_flags = TT_POWER_FLAG_MAX_AI_CLK | TT_POWER_FLAG_MRISC_PHY_WAKEUP | TT_POWER_FLAG_TENSIX_ENABLE |
-                      TT_POWER_FLAG_L2CPU_ENABLE;
+    // Keep L2CPU (SiFive X280) clock-gated by default (-3 W/chip = -12 W across QB2) until opted in via MODUQB2_L2CPU_ENABLE=1.
+    const char *en_l2 = std::getenv("MODUQB2_L2CPU_ENABLE");
+    const uint32_t l2_flag = (en_l2 && en_l2[0] == '1') ? TT_POWER_FLAG_L2CPU_ENABLE : 0u;
+    pwr.power_flags = TT_POWER_FLAG_MAX_AI_CLK | TT_POWER_FLAG_MRISC_PHY_WAKEUP | TT_POWER_FLAG_TENSIX_ENABLE | l2_flag;
     if (::ioctl(impl_->fd, TENSTORRENT_IOCTL_SET_POWER_STATE, &pwr) != 0) {
         throw std::runtime_error("TENSTORRENT_IOCTL_SET_POWER_STATE failed");
     }

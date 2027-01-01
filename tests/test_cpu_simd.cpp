@@ -179,6 +179,94 @@ int main() {
         std::printf("[PASS] index_score+topk512(K=4096, 1q): %.1f us (8L*6q=%.2f ms)\n", us, us * 48.0 / 1000.0);
     }
 
+    // 5. Fused single-region mhc_post_pre_fused_avx512 parity vs unfused mhc_post + mhc_pre & speed (T=6)
+    {
+        const uint32_t T = 6u;
+        constexpr uint32_t kFlat = kHc * kDim;
+        std::vector<float> H_ref(size_t(T) * kFlat), H_fus(size_t(T) * kFlat), Y(size_t(T) * kDim);
+        std::vector<float> pre_ref(size_t(T) * kHc), pre_fus(size_t(T) * kHc);
+        std::vector<float> W(size_t(kHcMix) * kFlat), norm_w(kDim);
+        float hc_scale[3] = {0.5f, 0.5f, 0.5f};
+        float hc_base[kHcMix]{};
+        for (float &v : H_ref) v = dist(rng);
+        H_fus = H_ref;
+        for (float &v : Y) v = dist(rng);
+        for (float &v : W) v = dist(rng);
+        for (float &v : norm_w) v = 1.0f + 0.1f * dist(rng);
+        for (uint32_t i = 0; i < kHcMix; ++i) hc_base[i] = 0.05f * dist(rng);
+        Q8Matrix hc_fn;
+        hc_fn.build(W.data(), kHcMix, kFlat, false);
+        std::vector<MhcParams> p_prev(T), p_ref(T), p_fus(T);
+        for (uint32_t t = 0; t < T; ++t) {
+            float m_init[kHcMix];
+            for (uint32_t i = 0; i < kHcMix; ++i) m_init[i] = dist(rng);
+            hc_split_sinkhorn_cpu(m_init, hc_scale, hc_base, 1e-6f, 20u, p_prev[t]);
+        }
+        std::vector<uint16_t> xb_ref(size_t(T) * kDim), xb_fus(size_t(T) * kDim);
+        std::vector<float> xf_ref(size_t(T) * kDim), xf_fus(size_t(T) * kDim);
+
+        mhc_post_batch_avx512(H_ref.data(), pre_ref.data(), Y.data(), p_prev.data(), T);
+        mhc_pre_batch_avx512(H_ref.data(), pre_ref.data(), T, hc_fn, hc_scale, hc_base, norm_w.data(),
+                             1e-6f, 1e-6f, 20u, false, p_ref.data(), xb_ref.data(), xf_ref.data());
+        mhc_post_pre_fused_avx512(H_fus.data(), pre_fus.data(), Y.data(), p_prev.data(), T, hc_fn, hc_scale,
+                                  hc_base, norm_w.data(), 1e-6f, 1e-6f, 20u, false, p_fus.data(), xb_fus.data(), xf_fus.data());
+
+        double max_h = 0.0, max_x = 0.0, max_p = 0.0;
+        for (size_t i = 0; i < H_ref.size(); ++i) max_h = std::max(max_h, double(std::fabs(H_ref[i] - H_fus[i])));
+        for (size_t i = 0; i < xf_ref.size(); ++i) max_x = std::max(max_x, double(std::fabs(xf_ref[i] - xf_fus[i])));
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t j = 0; j < kHc; ++j) {
+                max_p = std::max(max_p, double(std::fabs(p_ref[t].pre[j] - p_fus[t].pre[j])));
+                max_p = std::max(max_p, double(std::fabs(p_ref[t].post[j] - p_fus[t].post[j])));
+            }
+            for (uint32_t j = 0; j < 16u; ++j)
+                max_p = std::max(max_p, double(std::fabs(p_ref[t].comb[j] - p_fus[t].comb[j])));
+        }
+        assert(max_h < 1e-6 && max_x < 1e-5 && max_p < 1e-5);
+        for (size_t i = 0; i < xb_ref.size(); ++i) assert(xb_ref[i] == xb_fus[i]);
+
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 200; ++r) {
+            mhc_post_pre_fused_avx512(H_fus.data(), pre_fus.data(), Y.data(), p_prev.data(), T, hc_fn, hc_scale,
+                                      hc_base, norm_w.data(), 1e-6f, 1e-6f, 20u, false, p_fus.data(), xb_fus.data(), xf_fus.data());
+        }
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200.0;
+        std::printf("[PASS] mhc_post_pre_fused(T=6): max_h=%.1e max_x=%.1e max_p=%.1e | %.1f us (80x=%.2f ms!)\n",
+                    max_h, max_x, max_p, us, us * 80.0 / 1000.0);
+    }
+
+    // 6. 4-way unrolled AVX-512 argmax_bf16 & argmax_bf16_add bit-exact parity + speed (vocab 32,320/chip)
+    {
+        const uint32_t N = kVocab / 4u;
+        std::vector<uint16_t> a(N), b(N);
+        for (uint32_t i = 0; i < N; ++i) {
+            a[i] = f32_to_bf16_scalar(dist(rng));
+            b[i] = f32_to_bf16_scalar(dist(rng));
+        }
+        // Inject tie at lower index to verify tie-breaking
+        a[100] = f32_to_bf16_scalar(9.5f);
+        a[20000] = f32_to_bf16_scalar(9.5f);
+        uint32_t ref_i = 0, ref_ai = 0;
+        float ref_v = -1e30f, ref_av = -1e30f;
+        for (uint32_t i = 0; i < N; ++i) {
+            float va = bf16_to_f32_scalar(a[i]);
+            if (va > ref_v) { ref_v = va; ref_i = i; }
+            float vs = va + bf16_to_f32_scalar(b[i]);
+            if (vs > ref_av) { ref_av = vs; ref_ai = i; }
+        }
+        float got_v = 0.0f, got_av = 0.0f;
+        uint32_t got_i = argmax_bf16_avx512(a.data(), N, got_v);
+        uint32_t got_ai = argmax_bf16_add_avx512(a.data(), b.data(), N, got_av);
+        assert(got_i == ref_i && got_v == ref_v);
+        assert(got_ai == ref_ai && got_av == ref_av);
+        auto t0 = std::chrono::steady_clock::now();
+        uint32_t acc_idx = 0;
+        for (int r = 0; r < 2000; ++r) acc_idx ^= argmax_bf16_avx512(a.data(), N, got_v);
+        if (acc_idx == 0xFFFFFFFFu) std::printf("unreachable\n");
+        double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 2000.0;
+        std::printf("[PASS] argmax_bf16_4way(32320/chip): exact idx=%u | %.2f us/call\n", got_i, us);
+    }
+
     std::printf("ALL CPU SIMD UNIT TESTS PASSED\n");
     return 0;
 }

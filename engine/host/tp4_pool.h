@@ -49,19 +49,21 @@ static inline const char *expert_mode_name(ExpertMode m) {
 }
 
 // -----------------------------------------------------------------------------
-// Lock-free 4-chip persistent worker pool (pinned to CPUs 12..15, disjoint from OpenMP 0..7)
+// Lock-free 4-chip persistent worker pool (Chip 0 inline on caller, Chips 1..3 pinned to SMT CPUs 13..15)
+// Zero std::function overhead via static trampoline; bounded spin + C++20 atomic::wait -> 0% idle CPU!
 // -----------------------------------------------------------------------------
 class ChipPool4 {
 public:
     ChipPool4() {
-        for (uint32_t c = 0; c < kChips; ++c) {
-            workers_[c] = std::thread([this, c]() { worker_loop(c); });
+        for (uint32_t c = 1u; c < kChips; ++c) {
+            workers_[c - 1u] = std::thread([this, c]() { worker_loop(c); });
         }
     }
 
     ~ChipPool4() {
         stop_.store(true, std::memory_order_release);
         gen_.fetch_add(1u, std::memory_order_acq_rel);
+        gen_.notify_all();
         for (auto &t : workers_) {
             if (t.joinable()) t.join();
         }
@@ -70,17 +72,30 @@ public:
     ChipPool4(const ChipPool4 &) = delete;
     ChipPool4 &operator=(const ChipPool4 &) = delete;
 
-    // Run `fn(chip_id)` concurrently on all 4 chip worker threads and spin-wait for completion (< 0.5 us overhead).
+    // Run `fn(chip_id)` concurrently on all 4 chips: Chips 1..3 on worker threads, Chip 0 inline on caller!
     template <typename Fn>
     void run(Fn &&fn) {
-        std::function<void(uint32_t)> f(std::forward<Fn>(fn));
-        cur_fn_ = &f;
+        using Decayed = std::remove_reference_t<Fn>;
+        ctx_ = const_cast<void *>(static_cast<const void *>(&fn));
+        tramp_ = [](void *p, uint32_t c) { (*static_cast<Decayed *>(p))(c); };
+        err_ = nullptr;
         done_cnt_.store(0u, std::memory_order_relaxed);
         gen_.fetch_add(1u, std::memory_order_acq_rel);
-        while (done_cnt_.load(std::memory_order_acquire) < kChips) {
+        gen_.notify_all();
+
+        // Execute Chip 0 inline on caller thread (eliminates 1 thread wakeup + cache bounce!)
+        try {
+            fn(0u);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu_);
+            if (!err_) err_ = std::current_exception();
+        }
+
+        while (done_cnt_.load(std::memory_order_acquire) < (kChips - 1u)) {
             _mm_pause();
         }
-        cur_fn_ = nullptr;
+        tramp_ = nullptr;
+        ctx_ = nullptr;
         if (err_) {
             auto e = err_;
             err_ = nullptr;
@@ -90,7 +105,7 @@ public:
 
 private:
     void worker_loop(uint32_t c) {
-        // Pin chip worker c to SMT sibling 12 + c (leaves physical cores 0..7 completely free for OpenMP Zen 5 SIMD!)
+        // Pin chip worker c in {1,2,3} to SMT sibling 12 + c (leaves physical cores 0..7 free for OpenMP Zen 5 SIMD!)
         cpu_set_t cs;
         CPU_ZERO(&cs);
         CPU_SET(12u + c, &cs);
@@ -101,15 +116,18 @@ private:
             uint64_t g = gen_.load(std::memory_order_acquire);
             if (g == seen) {
                 uint32_t spins = 0;
+                while ((g = gen_.load(std::memory_order_acquire)) == seen && spins < 40000u) {
+                    _mm_pause();
+                    ++spins;
+                }
                 while ((g = gen_.load(std::memory_order_acquire)) == seen) {
-                    if (++spins < 200000u) _mm_pause();
-                    else std::this_thread::yield();
+                    gen_.wait(seen, std::memory_order_acquire);
                 }
             }
             if (stop_.load(std::memory_order_acquire)) return;
             seen = g;
             try {
-                (*cur_fn_)(c);
+                tramp_(ctx_, c);
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu_);
                 if (!err_) err_ = std::current_exception();
@@ -118,11 +136,12 @@ private:
         }
     }
 
-    std::array<std::thread, kChips> workers_;
-    std::atomic<uint64_t> gen_{0};
-    std::atomic<uint32_t> done_cnt_{0};
+    std::array<std::thread, kChips - 1u> workers_;
+    alignas(64) std::atomic<uint64_t> gen_{0};
+    alignas(64) std::atomic<uint32_t> done_cnt_{0};
     std::atomic<bool> stop_{false};
-    std::function<void(uint32_t)> *cur_fn_ = nullptr;
+    void (*tramp_)(void *, uint32_t) = nullptr;
+    void *ctx_ = nullptr;
     std::mutex err_mu_;
     std::exception_ptr err_;
 };
@@ -329,23 +348,28 @@ public:
         }
     }
 
-    // Job-parallel 2x wo_a per chip in 1 EXEC_RING doorbell (T<=6 fits BH_INPUT_BYTES=96 KiB: 2*6*4096*2=96 KiB!)
-    void exec_woa_ring_bf16(uint32_t run_a0, uint32_t run_a1, const uint16_t *o_bf16_64h, uint32_t T,
-                            uint16_t *oa_bf16_8192) {
+    // Fused per-chip (2x wo_a) -> K-sharded wo_b (5120 x 2048/ch, 120/120 tiles!) in ONE 4-chip dispatch!
+    // Eliminates host oa_8192 concat, cuts wo_b input DMA 4x, and eliminates 1 thread barrier per layer!
+    void exec_woa_wob_kshard_tp4(uint32_t run_a0, uint32_t run_a1, uint32_t run_wob,
+                                 const uint16_t *o_bf16_64h, uint32_t T, float *y_f32_out) {
         constexpr uint32_t kInGrp = 4096u;
         constexpr uint32_t kOutGrp = 1024u;
+        constexpr uint32_t kMidK = 2u * kOutGrp; // 2048
         const size_t need_in = size_t(2u) * T * kInGrp;
-        const size_t need_out = size_t(2u) * T * kOutGrp;
+        const size_t need_mid = size_t(T) * kMidK;
+        const size_t need_out = std::max(size_t(2u) * T * kOutGrp, size_t(T) * kDim);
         for (uint32_t c = 0; c < kChips; ++c) {
             if (sc_in_[c].size() < need_in) sc_in_[c].resize(need_in);
+            if (sc_mid_[c].size() < need_mid) sc_mid_[c].resize(need_mid);
             if (sc_out_[c].size() < need_out) sc_out_[c].resize(need_out);
+        }
+        pool_.run([&](uint32_t c) {
+            // Pack chip c's 2 attention output groups into sc_in_[c]
             for (uint32_t t = 0; t < T; ++t) {
                 const uint16_t *src = o_bf16_64h + size_t(t) * (kHeads * kHeadDim);
                 std::memcpy(sc_in_[c].data() + size_t(t) * kInGrp, src + size_t(2u * c) * kInGrp, kInGrp * 2u);
                 std::memcpy(sc_in_[c].data() + size_t(T + t) * kInGrp, src + size_t(2u * c + 1u) * kInGrp, kInGrp * 2u);
             }
-        }
-        pool_.run([&](uint32_t c) {
             if (T <= 6u) {
                 BhExecRingEntry ent[2]{};
                 ent[0].run_idx = run_a0;
@@ -359,20 +383,134 @@ public:
                 ent[1].in_byte_offset = T * kInGrp * 2u;
                 ent[1].out_byte_offset = T * kOutGrp * 2u;
                 devs_[c]->exec_run_ring_bf16(sc_in_[c].data(), uint32_t(need_in * 2u), ent, 2u,
-                                             sc_out_[c].data(), uint32_t(need_out * 2u));
+                                             sc_out_[c].data(), uint32_t(size_t(2u) * T * kOutGrp * 2u));
             } else {
                 devs_[c]->exec_run_batch_bf16_stream(run_a0, sc_in_[c].data(), kInGrp, sc_out_[c].data(), kOutGrp, T);
                 devs_[c]->exec_run_batch_bf16_stream(run_a1, sc_in_[c].data() + size_t(T) * kInGrp, kInGrp,
                                                      sc_out_[c].data() + size_t(T) * kOutGrp, kOutGrp, T);
             }
+            // Interleave chip c's [wo_a0(t), wo_a1(t)] -> sc_mid_[c][t][0..2047] in local L1 cache
+            for (uint32_t t = 0; t < T; ++t) {
+                uint16_t *md = sc_mid_[c].data() + size_t(t) * kMidK;
+                std::memcpy(md, sc_out_[c].data() + size_t(t) * kOutGrp, kOutGrp * 2u);
+                std::memcpy(md + kOutGrp, sc_out_[c].data() + size_t(T + t) * kOutGrp, kOutGrp * 2u);
+            }
+            // K-sharded wo_b (5120 x 2048/ch) -> partial [T][5120] in sc_out_[c]
+            if (T <= 24u) {
+                devs_[c]->exec_run_batch_bf16(run_wob, sc_mid_[c].data(), kMidK, sc_out_[c].data(), kDim, T);
+            } else {
+                devs_[c]->exec_run_batch_bf16_stream(run_wob, sc_mid_[c].data(), kMidK, sc_out_[c].data(), kDim, T);
+            }
         });
-        for (uint32_t t = 0; t < T; ++t) {
-            uint16_t *dst = oa_bf16_8192 + size_t(t) * (kOGroups * kOLora);
-            for (uint32_t c = 0; c < kChips; ++c) {
-                std::memcpy(dst + size_t(2u * c) * kOutGrp, sc_out_[c].data() + size_t(t) * kOutGrp, kOutGrp * 2u);
-                std::memcpy(dst + size_t(2u * c + 1u) * kOutGrp, sc_out_[c].data() + size_t(T + t) * kOutGrp, kOutGrp * 2u);
+        allreduce4_bf16_to_f32_avx512(sc_out_[0].data(), sc_out_[1].data(), sc_out_[2].data(), sc_out_[3].data(),
+                                      y_f32_out, size_t(T) * kDim);
+    }
+
+    // K-sharded dense matmul (e.g. dspark.fc: 5120 x 15360 -> 5120 x 3840/ch, 4x less input DMA, up to T<=12 in 1 call!)
+    void exec_kshard_to_f32(uint32_t run_id, const uint16_t *x_bf16_full, uint32_t k_full, uint32_t out_rows,
+                            uint32_t T, float *y_f32_out) {
+        const uint32_t k_chip = k_full / kChips;
+        const size_t need_in = size_t(T) * k_chip;
+        const size_t need_out = size_t(T) * out_rows;
+        for (uint32_t c = 0; c < kChips; ++c) {
+            if (sc_in_[c].size() < need_in) sc_in_[c].resize(need_in);
+            if (sc_out_[c].size() < need_out) sc_out_[c].resize(need_out);
+        }
+        pool_.run([&](uint32_t c) {
+            for (uint32_t t = 0; t < T; ++t) {
+                std::memcpy(sc_in_[c].data() + size_t(t) * k_chip,
+                            x_bf16_full + size_t(t) * k_full + size_t(c) * k_chip, k_chip * 2u);
+            }
+            if (need_in * 2u <= BH_INPUT_BYTES) {
+                devs_[c]->exec_run_batch_bf16(run_id, sc_in_[c].data(), k_chip, sc_out_[c].data(), out_rows, T);
+            } else {
+                devs_[c]->exec_run_batch_bf16_stream(run_id, sc_in_[c].data(), k_chip, sc_out_[c].data(), out_rows, T);
+            }
+        });
+        allreduce4_bf16_to_f32_avx512(sc_out_[0].data(), sc_out_[1].data(), sc_out_[2].data(), sc_out_[3].data(),
+                                      y_f32_out, need_out);
+    }
+
+    // Zero-copy 4-chip parallel LM Head + 4-way unrolled AVX-512 argmax directly over sc_out_[0..3]!
+    void exec_head_argmax_tp4(uint32_t run_id, const uint16_t *x_bf16, uint32_t k, uint32_t out_rows_chip,
+                              uint32_t T, uint16_t *logits_bf16_opt, uint32_t *greedy_out) {
+        const size_t need = size_t(T) * out_rows_chip;
+        for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < need) sc_out_[c].resize(need);
+        std::array<std::array<float, 16u>, kChips> c_val{};
+        std::array<std::array<uint32_t, 16u>, kChips> c_idx{};
+        const bool par_argmax = (greedy_out != nullptr && T <= 16u);
+        pool_.run([&](uint32_t c) {
+            devs_[c]->exec_run_batch_bf16(run_id, x_bf16, k, sc_out_[c].data(), out_rows_chip, T);
+            if (par_argmax) {
+                for (uint32_t t = 0; t < T; ++t) {
+                    float bv = -1e30f;
+                    const uint32_t bi = argmax_bf16_avx512(sc_out_[c].data() + size_t(t) * out_rows_chip, out_rows_chip, bv);
+                    c_val[c][t] = bv;
+                    c_idx[c][t] = c * out_rows_chip + bi;
+                }
+            }
+        });
+        if (par_argmax) {
+            for (uint32_t t = 0; t < T; ++t) {
+                float bv = c_val[0][t];
+                uint32_t bi = c_idx[0][t];
+                for (uint32_t c = 1u; c < kChips; ++c) {
+                    if (c_val[c][t] > bv || (c_val[c][t] == bv && c_idx[c][t] < bi)) {
+                        bv = c_val[c][t];
+                        bi = c_idx[c][t];
+                    }
+                }
+                greedy_out[t] = bi;
             }
         }
+        if (logits_bf16_opt) {
+            const uint32_t full_out = kChips * out_rows_chip;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t c = 0; c < kChips; ++c) {
+                    std::memcpy(logits_bf16_opt + size_t(t) * full_out + size_t(c) * out_rows_chip,
+                                sc_out_[c].data() + size_t(t) * out_rows_chip, out_rows_chip * sizeof(uint16_t));
+                }
+            }
+            if (greedy_out && !par_argmax) {
+                for (uint32_t t = 0; t < T; ++t) {
+                    float bv = 0.0f;
+                    greedy_out[t] = argmax_bf16_avx512(logits_bf16_opt + size_t(t) * full_out, full_out, bv);
+                }
+            }
+        }
+    }
+
+    // DSpark zero-copy sharded head store + 4-chip parallel Markov bias add + argmax (eliminates 2.8 MiB copies/draft!)
+    void exec_dspark_head_store_tp4(uint32_t run_id, const uint16_t *x_bf16, uint32_t k, uint32_t out_rows_chip, uint32_t T) {
+        const size_t need = size_t(T) * out_rows_chip;
+        for (uint32_t c = 0; c < kChips; ++c) if (sc_head_[c].size() < need) sc_head_[c].resize(need);
+        pool_.run([&](uint32_t c) {
+            devs_[c]->exec_run_batch_bf16(run_id, x_bf16, k, sc_head_[c].data(), out_rows_chip, T);
+        });
+    }
+
+    uint32_t exec_dspark_markov_argmax_tp4(uint32_t run_mk_w2, const uint16_t *mk_e, uint32_t rank,
+                                           uint32_t out_rows_chip, uint32_t head_tok_idx) {
+        for (uint32_t c = 0; c < kChips; ++c) if (sc_out_[c].size() < out_rows_chip) sc_out_[c].resize(out_rows_chip);
+        std::array<float, kChips> c_val{};
+        std::array<uint32_t, kChips> c_idx{};
+        pool_.run([&](uint32_t c) {
+            devs_[c]->exec_run_batch_bf16(run_mk_w2, mk_e, rank, sc_out_[c].data(), out_rows_chip, 1u);
+            float bv = -1e30f;
+            const uint32_t bi = argmax_bf16_add_avx512(
+                sc_head_[c].data() + size_t(head_tok_idx) * out_rows_chip, sc_out_[c].data(), out_rows_chip, bv);
+            c_val[c] = bv;
+            c_idx[c] = c * out_rows_chip + bi;
+        });
+        float bv = c_val[0];
+        uint32_t bi = c_idx[0];
+        for (uint32_t c = 1u; c < kChips; ++c) {
+            if (c_val[c] > bv || (c_val[c] == bv && c_idx[c] < bi)) {
+                bv = c_val[c];
+                bi = c_idx[c];
+            }
+        }
+        return bi;
     }
 
     // Fused TP=4 MoE layer (1 doorbell across 4 chips + 4-way AVX-512 AllReduce) + optional concurrent CPU offload fn!
@@ -414,24 +552,24 @@ public:
         }
     }
 
-    // M10a GDDR6-resident Prefill MoE across 4 chips + 4-way AVX-512 AllReduce (T <= 4096)
+    // M10a GDDR6-resident Prefill MoE across 4 chips + 4-way AVX-512 AllReduce (T <= 4096, zero-malloc scratch)
     void exec_prefill_moe_tp4(const uint16_t *x_bf16, uint32_t T,
                               const BhPrefillMoeEntry *entries, uint32_t num_entries,
                               const uint16_t *tok_ids, const float *weights, uint32_t total_pairs,
                               float *y_f32_out, float swiglu_lim) {
-        std::array<std::vector<uint16_t>, kChips> partials;
-        for (uint32_t c = 0; c < kChips; ++c) partials[c].resize(size_t(T) * kDim);
+        const size_t need = size_t(T) * kDim;
+        for (uint32_t c = 0; c < kChips; ++c) if (pf_partials_[c].size() < need) pf_partials_[c].resize(need);
         pool_.run([&](uint32_t c) {
             devs_[c]->exec_prefill_moe_layer_bf16(kPrefillScratchBase, kPrefillScratchBytes,
                                                   x_bf16, T, kDim, entries, num_entries,
                                                   tok_ids, weights, total_pairs,
-                                                  partials[c].data(), kDim, swiglu_lim);
+                                                  pf_partials_[c].data(), kDim, swiglu_lim);
         });
         #pragma omp parallel for schedule(static)
         for (uint32_t t = 0; t < T; ++t) {
             const size_t off = size_t(t) * kDim;
-            allreduce4_bf16_to_f32_avx512(partials[0].data() + off, partials[1].data() + off,
-                                          partials[2].data() + off, partials[3].data() + off,
+            allreduce4_bf16_to_f32_avx512(pf_partials_[0].data() + off, pf_partials_[1].data() + off,
+                                          pf_partials_[2].data() + off, pf_partials_[3].data() + off,
                                           y_f32_out + off, kDim);
         }
     }
@@ -439,7 +577,7 @@ public:
 private:
     ChipPool4 pool_;
     std::array<std::unique_ptr<bh_gsq::BlackholeDevice>, kChips> devs_;
-    std::array<std::vector<uint16_t>, kChips> sc_in_, sc_out_;
+    std::array<std::vector<uint16_t>, kChips> sc_in_, sc_mid_, sc_out_, sc_head_, pf_partials_;
     std::array<bh_gsq::ExpertPoolLayout, kChips> hot_pools_{};
     std::array<bh_gsq::ExpertPoolLayout, kChips> cold_pools_{};
     BhGsqCodebook iq3_cb_{};

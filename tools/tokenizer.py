@@ -88,18 +88,26 @@ def _set_token(tokens: list[str | None], idx: int, piece: str) -> None:
 
 
 class BpeDecoder:
-    """GPT-2 byte-level BPE token ID decoder with safe special-token handling."""
+    """GPT-2 byte-level BPE token ID decoder (and optional encoder when merges are loaded)."""
 
     def __init__(
         self,
         id_to_token: Sequence[str | None],
         *,
+        merges: Sequence[tuple[str, str]] | None = None,
         token_types: Sequence[int] | None = None,
         special_ids: Iterable[int] = (),
         literal_ids: Iterable[int] = (),
         named_special_ids: Mapping[str, int] | None = None,
     ) -> None:
         self.id_to_token: list[str | None] = list(id_to_token)
+        self.token_to_id: dict[str, int] = {
+            tok: idx for idx, tok in enumerate(self.id_to_token) if tok is not None
+        }
+        self.bpe_ranks: dict[tuple[str, str], int] = (
+            {pair: rank for rank, pair in enumerate(merges)} if merges else {}
+        )
+        self._bpe_cache: dict[str, list[str]] = {}
         self.token_types: list[int] | None = [int(t) for t in token_types] if token_types is not None else None
         self.named_special_ids: dict[str, int] = {
             str(k): int(v) for k, v in (named_special_ids or {}).items() if isinstance(v, int)
@@ -124,6 +132,190 @@ class BpeDecoder:
 
         # Every special token is also emitted literally (never GPT-2 byte-decoded).
         self.literal_ids.update(self.special_ids)
+        self._special_tokens_sorted: list[str] = sorted(
+            (self.id_to_token[i] for i in self.special_ids if i < len(self.id_to_token) and self.id_to_token[i]),
+            key=len,
+            reverse=True,
+        )
+
+    def _bpe_word(self, token: str) -> list[str]:
+        cached = self._bpe_cache.get(token)
+        if cached is not None:
+            return cached
+        word = list(token)
+        if len(word) <= 1 or not self.bpe_ranks:
+            self._bpe_cache[token] = word
+            return word
+        ranks = self.bpe_ranks
+        while len(word) > 1:
+            best_rank = 1 << 60
+            best_pair: tuple[str, str] | None = None
+            for i in range(len(word) - 1):
+                pair = (word[i], word[i + 1])
+                r = ranks.get(pair)
+                if r is not None and r < best_rank:
+                    best_rank = r
+                    best_pair = pair
+            if best_pair is None:
+                break
+            first, second = best_pair
+            merged: list[str] = []
+            i = 0
+            n = len(word)
+            while i < n:
+                if i + 1 < n and word[i] == first and word[i + 1] == second:
+                    merged.append(first + second)
+                    i += 2
+                else:
+                    merged.append(word[i])
+                    i += 1
+            word = merged
+        if len(self._bpe_cache) < 65536:
+            self._bpe_cache[token] = word
+        return word
+
+    def _encode_plain(self, text: str) -> list[int]:
+        if not text:
+            return []
+        ids: list[int] = []
+        b2u = BYTE_TO_UNICODE
+        t2i = self.token_to_id
+        # Split on whitespace boundaries (GPT-2/DeepSeek-style lightweight stdlib pre-tokenizer)
+        i = 0
+        n = len(text)
+        chunks: list[str] = []
+        while i < n:
+            if text[i].isspace():
+                j = i + 1
+                if text[i] == "\n" or text[i] == "\r":
+                    while j < n and text[j] in "\r\n":
+                        j += 1
+                else:
+                    while j < n and text[j].isspace() and text[j] not in "\r\n":
+                        j += 1
+                    # Attach single leading space to following word/digits as standard GPT-2 BPE does
+                    if j - i == 1 and j < n and not text[j].isspace():
+                        k = j
+                        if text[k].isdigit():
+                            while k < n and text[k].isdigit() and (k - j) < 3:
+                                k += 1
+                        elif text[k].isalpha():
+                            while k < n and text[k].isalpha():
+                                k += 1
+                        else:
+                            k = j + 1
+                        chunks.append(text[i:k])
+                        i = k
+                        continue
+                chunks.append(text[i:j])
+                i = j
+            elif text[i].isdigit():
+                j = i + 1
+                while j < n and text[j].isdigit() and (j - i) < 3:
+                    j += 1
+                chunks.append(text[i:j])
+                i = j
+            elif text[i].isalpha():
+                j = i + 1
+                while j < n and text[j].isalpha():
+                    j += 1
+                chunks.append(text[i:j])
+                i = j
+            else:
+                chunks.append(text[i])
+                i += 1
+
+        for ch in chunks:
+            mapped = "".join(b2u[b] for b in ch.encode("utf-8"))
+            for piece in self._bpe_word(mapped):
+                tid = t2i.get(piece)
+                if tid is not None:
+                    ids.append(tid)
+                else:
+                    for c in piece:
+                        ctid = t2i.get(c)
+                        if ctid is not None:
+                            ids.append(ctid)
+        return ids
+
+    def encode(self, text: str, *, add_bos: bool = False) -> list[int]:
+        """Encode UTF-8 text into BPE token IDs, matching special tokens literally."""
+        out: list[int] = []
+        if add_bos:
+            bos = self.named_special_ids.get("bos", self.token_to_id.get("<｜begin▁of▁sentence｜>", 0))
+            out.append(int(bos))
+        if not text:
+            return out
+        # Fast scan for special tokens (e.g. <｜User｜>, <｜Assistant｜>, </think>, <|im_start|>)
+        pos = 0
+        n = len(text)
+        t2i = self.token_to_id
+        specials = self._special_tokens_sorted
+        while pos < n:
+            next_idx = -1
+            next_tok = ""
+            if "<" in text[pos:]:
+                lt = text.find("<", pos)
+                for sp in specials:
+                    idx = text.find(sp, lt)
+                    if idx != -1 and (next_idx == -1 or idx < next_idx):
+                        next_idx = idx
+                        next_tok = sp
+                        if next_idx == lt:
+                            break
+            if next_idx == -1:
+                out.extend(self._encode_plain(text[pos:]))
+                break
+            if next_idx > pos:
+                out.extend(self._encode_plain(text[pos:next_idx]))
+            out.append(t2i[next_tok])
+            pos = next_idx + len(next_tok)
+        return out
+
+    def format_chat(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        *,
+        add_generation_prompt: bool = True,
+        thinking: bool = False,
+    ) -> list[int]:
+        """Format OpenAI/Anthropic chat messages into prompt token IDs (auto-detects DeepSeek vs ChatML)."""
+        if "<｜User｜>" in self.token_to_id and "<｜Assistant｜>" in self.token_to_id:
+            parts: list[str] = []
+            sys_parts: list[str] = []
+            for m in messages:
+                role = str(m.get("role", "user"))
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    content = "".join(
+                        str(b.get("text", "")) for b in content if isinstance(b, Mapping) and b.get("type") == "text"
+                    )
+                txt = str(content)
+                if role == "system":
+                    sys_parts.append(txt)
+                elif role == "user":
+                    parts.append(f"<｜User｜>{txt}")
+                elif role == "assistant":
+                    parts.append(f"<｜Assistant｜>{txt}<｜end▁of▁sentence｜>")
+            prefix = "\n\n".join(sys_parts)
+            prompt = (prefix + "".join(parts)) if prefix else "".join(parts)
+            if add_generation_prompt:
+                prompt += "<｜Assistant｜>"
+                if not thinking and "</think>" in self.token_to_id:
+                    prompt += "</think>"
+                elif thinking and "<think>" in self.token_to_id:
+                    prompt += "<think>"
+            return self.encode(prompt, add_bos=True)
+
+        # Generic ChatML fallback (<|im_start|>role\ncontent<|im_end|>\n)
+        parts = []
+        for m in messages:
+            role = str(m.get("role", "user"))
+            content = str(m.get("content", ""))
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n")
+        return self.encode("".join(parts), add_bos=False)
 
     @property
     def vocab_size(self) -> int:
@@ -340,8 +532,33 @@ def load_decoder(path: str | Path) -> BpeDecoder:
             if isinstance(cdata, Mapping):
                 _apply_tokenizer_config(cdata, tokens, special_ids, literal_ids, named_special_ids)
 
+        merges: list[tuple[str, str]] | None = None
+        merges_file = p / "merges.txt"
+        if merges_file.is_file():
+            merges = []
+            for ln in merges_file.read_text(encoding="utf-8").splitlines():
+                if not ln or ln.startswith("#version"):
+                    continue
+                sp = ln.split(" ")
+                if len(sp) == 2:
+                    merges.append((sp[0], sp[1]))
+        elif tok_json_file.is_file():
+            tdata = _load_json(tok_json_file)
+            if isinstance(tdata, Mapping) and isinstance(tdata.get("model"), Mapping):
+                raw_m = tdata["model"].get("merges")
+                if isinstance(raw_m, list):
+                    merges = []
+                    for item in raw_m:
+                        if isinstance(item, str):
+                            sp = item.split(" ")
+                            if len(sp) == 2:
+                                merges.append((sp[0], sp[1]))
+                        elif isinstance(item, list) and len(item) == 2:
+                            merges.append((str(item[0]), str(item[1])))
+
         return BpeDecoder(
             tokens,
+            merges=merges,
             token_types=token_types,
             special_ids=special_ids,
             literal_ids=literal_ids,

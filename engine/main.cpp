@@ -24,10 +24,13 @@ static void print_usage() {
                  "  --pack DIR              GGUF directory (IQ1_M or IQ2_XXS 5-shard + Engram-IQ4_NL.gguf)\n"
                  "  --dspark FILE           DSpark-3 MXFP4 GGUF drafter path\n"
                  "  --cache-dir DIR         Persistent NVMe TP=4 weight cache dir (~20s warm reload)\n"
-                 "  --heat-file FILE        Zipf expert heat file (default: auto profiles/ds41_default_heat.bin)\n"
+                 "  --heat-file FILE        Zipf/HEAT expert heat file (default: auto profiles/ds41_1214_heat.bin -> default)\n"
+                 "  --dump-heat FILE        Dump native 1214 HEAT v1 expert hit profile on exit\n"
+                 "  --dspark-pin            Pin 384 DSpark experts HOT (default off -> +384 HOT slots for main trunk)\n"
                  "  --expert-mode MODE      hybrid (BFP2+TQ1_75, 100%% GDDR6) | bfp4-tq1 | bfp4-offload | iq3-offload\n"
                  "  --vram-budget-pct N     GDDR6 expert budget 5..100%% (default 100; <100 offloads cold to Host RAM CPU)\n"
-                 "  --dense-fmt FMT         bfp4 (default, ~141 MiB/ch) | bfp8\n"
+                 "  --dense-fmt FMT         bfp4 (default, ~141 MiB/ch) | bfp8 | tier1b (BFP8 dense/main-head + BFP4 draft-head)\n"
+                 "  --bh-router             Run all 43 routers in BFP8_b on 4x Blackhole for T <= 256\n"
                  "  --gsq-opt               Enable Lloyd-optimal GSQ exponent search on expert packing\n"
                  "  --cpu-quant f32|q8      Host CPU mHC/router precision (default q8 AVX-512 VNNI)\n"
                  "  --max-ctx N             Max context length up to 1048576 (Host RAM KV, default 65536)\n"
@@ -128,6 +131,9 @@ int main(int argc, char **argv) {
         else if (a == "--dspark" && hv) opt.dspark_path = argv[++i];
         else if (a == "--cache-dir" && hv) opt.cache_dir = argv[++i];
         else if (a == "--heat-file" && hv) opt.heat_file = argv[++i];
+        else if (a == "--dump-heat" && hv) opt.dump_heat_file = argv[++i];
+        else if (a == "--dspark-pin") opt.dspark_pin = true;
+        else if (a == "--bh-router") opt.bh_router = true;
         else if (a == "--expert-mode" && hv) {
             const std::string m = argv[++i];
             if (m == "hybrid") opt.expert_mode = ExpertMode::Hybrid;
@@ -138,8 +144,9 @@ int main(int argc, char **argv) {
         } else if (a == "--vram-budget-pct" && hv) opt.vram_budget_pct = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dense-fmt" && hv) {
             const std::string f = argv[++i];
-            if (f == "bfp4") { opt.dense_fmt = BH_FMT_BFP4; opt.gsq_opt_dense = true; }
-            else if (f == "bfp8") { opt.dense_fmt = BH_FMT_BFP8; opt.gsq_opt_dense = false; }
+            if (f == "bfp4") { opt.dense_fmt = BH_FMT_BFP4; opt.gsq_opt_dense = true; opt.tier1b_dense = false; }
+            else if (f == "bfp8") { opt.dense_fmt = BH_FMT_BFP8; opt.gsq_opt_dense = false; opt.tier1b_dense = false; }
+            else if (f == "tier1b") { opt.dense_fmt = BH_FMT_BFP8; opt.gsq_opt_dense = false; opt.tier1b_dense = true; }
             else { std::fprintf(stderr, "Unknown --dense-fmt: %s\n", f.c_str()); return 1; }
         } else if (a == "--gsq-opt") opt.gsq_opt_exp = true;
         else if (a == "--cpu-quant" && hv) {

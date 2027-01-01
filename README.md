@@ -18,12 +18,13 @@ See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the complete L1/DMA/ERI
 
 ## Verified QuietBox 2 4-Chip Silicon Baseline
 
-Measured on **DeepSeek-V4.1-Flash-1214 (748.5B, 40L, 384E top-6 + 1 shared)** running **100% GDDR6 hybrid experts** (`2,897 BFP2_b` + `12,847 BH-TQ1_75`) with **DSpark-3 MXFP4** speculative decoding on `4× Blackhole P300c` (`1,350 MHz` `tt_aiclk`, `0` thermal trips):
+Measured on **DeepSeek-V4.1-Flash-1214 (748.5B, 40L, 384E top-6 + 1 shared)** running **100% GDDR6 hybrid experts** (`BFP2_b` HOT + `BH-TQ1_75` COLD) with **DSpark-3 MXFP4** speculative decoding on `4× Blackhole P300c` (`1,350 MHz` `tt_aiclk`, `0` thermal trips):
 
-| Quantization Pack & Mode | Warm Reload | `CORE7` Pass | `CORE7` Decode (`avg / peak`) | `CODE2` Verify-Only | `GSM8K-10` Accuracy | `GSM8K-10` Decode (`avg / peak`) | Peak ASIC Temp |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`IQ1_M` hybrid** | `40.4 s` | **7 / 7** | **`94.19 / 132.18 tok/s`** | `141.4 tok/s` | **8 / 10** | **`97.28 / 118.80 tok/s`** | `51.6 °C` |
-| **`IQ2_XXS` hybrid `--gsq-opt`** | `25.3 s` | **7 / 7** | **`80.57 / 121.80 tok/s`** | **`148.5 tok/s`** *(DSpark acc `87.7%`)* | **6 / 10** strict-384 *(9/10 solved in CoT)* | **`93.23 / 115.71 tok/s`** | `58.7 °C` |
+| Configuration | `CORE7` Pass | `CORE7` Decode (`avg / peak`) | `CODE2` Verify-Only | `GSM8K-10` Accuracy | `GSM8K-10` Decode (`avg / peak`) | Peak ASIC Temp |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **M1 Flagship (`IQ1_M` hybrid, `--bh-router`, K-shard `wo_b`/`fc`, fused mHC, 1214 heat, `L2CPU=0`)** | **7 / 7** | **`114.94 / 150.49 tok/s`** | **`162.2 tok/s`** *(DSpark acc `86.3%`)* | **9 / 10** | **`116.78 / 135.28 tok/s`** | `62.6 °C` |
+| Baseline (`IQ1_M` hybrid, pre-M1) | **7 / 7** | `94.19 / 132.18 tok/s` | `141.4 tok/s` | 8 / 10 | `97.28 / 118.80 tok/s` | `51.6 °C` |
+| Baseline (`IQ2_XXS` hybrid `--gsq-opt`, pre-M1) | **7 / 7** | `80.57 / 121.80 tok/s` | `148.5 tok/s` *(DSpark acc `87.7%`)* | 6 / 10 strict-384 *(9/10 CoT)* | `93.23 / 115.71 tok/s` | `58.7 °C` |
 
 ---
 

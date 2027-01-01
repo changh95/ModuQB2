@@ -29,6 +29,10 @@ static inline void ds41_prefetch_r(const void *) {}
 #endif
 
 void ds41_dequant(uint32_t type, const void *src, float *dst, int64_t n) {
+    if (type == 0u) {
+        std::memcpy(dst, src, size_t(n) * sizeof(float));
+        return;
+    }
     const auto *tr = ggml_get_type_traits(ggml_type(type));
     if (tr == nullptr || tr->to_float == nullptr) {
         throw std::runtime_error("ds41_dequant: no to_float for ggml type " + std::to_string(type));

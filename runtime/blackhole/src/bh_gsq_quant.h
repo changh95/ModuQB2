@@ -34,8 +34,8 @@ float bf16_to_f32(uint16_t h);
 // Pack one 16-row strip (shape [16, k], row-major FP32) into Blackhole hardware strip bytes.
 std::vector<uint8_t> pack_strip_bf16(const float *w16, uint32_t k);
 std::vector<uint8_t> pack_strip_bfp8(const float *w16, uint32_t k);
-std::vector<uint8_t> pack_strip_bfp4(const float *w16, uint32_t k, bool gsq_opt = true);
-std::vector<uint8_t> pack_strip_bfp2(const float *w16, uint32_t k, bool gsq_opt = true);
+std::vector<uint8_t> pack_strip_bfp4(const float *w16, uint32_t k, bool gsq_opt = true, const float *row_imp16 = nullptr);
+std::vector<uint8_t> pack_strip_bfp2(const float *w16, uint32_t k, bool gsq_opt = true, const float *row_imp16 = nullptr);
 std::vector<uint8_t> pack_strip_tq1_75(const float *w16, uint32_t k, bool gsq_opt = false);
 
 // Fit an optimal 8-level non-uniform GSQ codebook on sample weights (Lloyd-Max / coordinate descent).

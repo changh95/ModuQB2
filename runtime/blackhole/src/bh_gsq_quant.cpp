@@ -158,7 +158,7 @@ std::vector<uint8_t> pack_strip_bfp8(const float *w16, uint32_t k) {
 
 // Per-chunk column-shared Blackhole BFP4_b layout (transpose=false):
 // Each chunk stores [ck_tiles * 16 B column exponents] followed by [ck_tiles * 128 B column-major nibbles].
-std::vector<uint8_t> pack_strip_bfp4(const float *w16, uint32_t k, bool gsq_opt) {
+std::vector<uint8_t> pack_strip_bfp4(const float *w16, uint32_t k, bool gsq_opt, const float *row_imp16) {
     const uint32_t k_tiles = k / 16u;
     std::vector<uint8_t> out(size_t(k_tiles) * 144u, 0u);
     const uint32_t chunk_tiles = BH_CHUNK_K / 16u;
@@ -215,7 +215,8 @@ std::vector<uint8_t> pack_strip_bfp4(const float *w16, uint32_t k, bool gsq_opt)
                             int best_m = int(av * inv_step + 0.5f);
                             if (best_m > 7) best_m = 7;
                             float d = av - float(best_m) * step;
-                            err += double(d) * double(d);
+                            const double rw = row_imp16 ? double(row_imp16[r]) : 1.0;
+                            err += rw * double(d) * double(d);
                             qtmp[r] = (best_m == 0) ? 0u : uint8_t((sign << 3) | uint8_t(best_m));
                         }
                         if (err < best_err) {
@@ -237,7 +238,7 @@ std::vector<uint8_t> pack_strip_bfp4(const float *w16, uint32_t k, bool gsq_opt)
 
 // Per-chunk column-shared Blackhole BFP2_b layout (format=15, transpose=false):
 // Each chunk stores [ck_tiles * 16 B column exponents] followed by [ck_tiles * 64 B column-major 2-bit codes].
-std::vector<uint8_t> pack_strip_bfp2(const float *w16, uint32_t k, bool gsq_opt) {
+std::vector<uint8_t> pack_strip_bfp2(const float *w16, uint32_t k, bool gsq_opt, const float *row_imp16) {
     const uint32_t k_tiles = k / 16u;
     std::vector<uint8_t> out(size_t(k_tiles) * 80u, 0u);
     const uint32_t chunk_tiles = BH_CHUNK_K / 16u;
@@ -290,14 +291,15 @@ std::vector<uint8_t> pack_strip_bfp2(const float *w16, uint32_t k, bool gsq_opt)
                     for (uint32_t r = 0u; r < 16u; ++r) {
                         float v = col[r];
                         float av = std::fabs(v);
+                        const double rw = row_imp16 ? double(row_imp16[r]) : 1.0;
                         if (av >= thresh) {
                             uint8_t sign = (std::bit_cast<uint32_t>(v) >> 31) & 1u;
                             float recon = sign ? -level : level;
                             double d = double(v) - double(recon);
-                            err += d * d;
+                            err += rw * d * d;
                             qtmp[r] = uint8_t((sign << 1) | 1u); // 0b01 (+1) or 0b11 (-1), never 0b10
                         } else {
-                            err += double(v) * double(v);
+                            err += rw * double(v) * double(v);
                             qtmp[r] = 0u;
                         }
                     }

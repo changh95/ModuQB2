@@ -100,6 +100,7 @@ bench:
 test: build/test-cpu-simd
 	$(MAKE) -C $(RUNTIME_DIR) test
 	OMP_NUM_THREADS=8 GOMP_CPU_AFFINITY=0-7 OMP_WAIT_POLICY=ACTIVE ./build/test-cpu-simd
+	python3 tests/test_server.py
 
 clean:
 	rm -rf build && $(MAKE) -C $(RUNTIME_DIR) clean
