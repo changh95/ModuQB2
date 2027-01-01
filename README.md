@@ -62,6 +62,15 @@ Measured on **Wave 4A `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`** (`26.4B`, `704` tens
 | **Blackhole L1 Repack (`256 KiB`, `BH_CYCLES`)** | `1w` vs `8w lw8→sw8` vs `5-RISC` | `737.8k` → **`308.5k`** → **`55.0k cy`** | **`2.39×`** (`8-word`) / **`13.40×`** (`5-RISC` parallel = `4.76 B/cy`) |
 | **Blackhole FPU `MVMUL` (`BH_CYCLES`, 256 ops)** | `LoFi` / `HiFi2 (fincr=2)` / `HiFi4` | **`4.92`** / **`10.20`** / **`21.80 cy/op`** | Zero DST stall via `TTI_REPLAY`; `TB1920` SFPU = **`12.52 cy/64-elem`** |
 
+### Verified M6 Multi-Tenant Serving (`SmartQueue` 4-Lane), Multi-Topology & Extended TTC
+
+| M6 Deliverable | Verification Scope | Measured Result |
+| :--- | :--- | :--- |
+| **`SmartQueue` 4-Lane + Continuous Batching (`B=1..16`)** | `tests/test_server.py` (`11/11` endpoints + `32` concurrent) | Exact `INTERACTIVE > SPEC_BATCH > LONG_PREFILL > PREFIX_WARMUP`, `97.3%` prefix hit, `0` leaked slots |
+| **Live 5-Tier Telemetry Dashboard (`/dashboard`, `/v1/telemetry`)** | Live `748.5B` `4× Blackhole` HTTP/SSE soak (OpenAI + Anthropic `T=0` & `T=0.6`) | `4/4` concurrent live requests OK (`104.7` peak tok/s, `44.4 °C`, `0` trips, `0` leaked slots) |
+| **`TopologyPlanner` (`1× P150a`, `QB2 4× BH`, `8× BH`)** | `44` plans (`11` models × `4` topologies) | `44/44` valid (`%64`/`%16` aligned, `<= 95%` GDDR6, automatic DDR5 spill & `ERISC` ring/torus) |
+| **Extended Adaptive-Depth TTC (`Ouro`, `Huginn`)** | `LoopGraph` + `SlotAliasMap` + `TtcAdaptiveRunner` | `Huginn` `132` visits in `8` physical KV slots (`16.5×` sharing), **`82.3%`** TTC compute saved (`Ouro`: **`53.6%`**) |
+
 ### Verified M2 Long-Context Prefill, NIAH & 3-Tier `*.pfx` Prefix Reuse (`4× Blackhole P300c`)
 
 Measured on `DeepSeek-V4.1-Flash-1214` (`IQ2_XXS` hybrid, `tier1b`, `kKvFp4 288 B/r` + `kKvFp4p 80 B/r`, `M9c WO_CHAIN`, `M10c` 4-chip `BFP8_K` Indexer, bit-exact YOCO `kv_only=1`, `--prefill-chunk 2048`, `0` thermal trips, peak ASIC **`58.67 °C`**):

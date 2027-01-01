@@ -31,6 +31,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import thermal_log  # noqa: E402
+from smart_queue import DASHBOARD_HTML, SmartQueue, collect_5tier_telemetry  # noqa: E402
 from tokenizer import BpeDecoder, load_decoder  # noqa: E402
 
 
@@ -155,12 +156,14 @@ class ModuQB2HttpServer(ThreadingHTTPServer):
         tokenizer: BpeDecoder,
         model_name: str,
         api_key: str | None = None,
+        max_batch_slots: int = 16,
     ) -> None:
         super().__init__(addr, ModuQB2Handler)
         self.engine = engine
         self.tokenizer = tokenizer
         self.model_name = model_name
         self.api_key = api_key
+        self.smart_queue = SmartQueue(max_batch_slots=max_batch_slots)
 
 
 class ModuQB2Handler(BaseHTTPRequestHandler):
@@ -208,6 +211,14 @@ class ModuQB2Handler(BaseHTTPRequestHandler):
                 {"status": "ok", "engine": "ModuQB2", "model": self.server.model_name, "max_ctx": self.server.engine.max_ctx},
             )
             return
+        if path == "/dashboard":
+            raw = DASHBOARD_HTML.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if not self._check_auth():
             return
         if path == "/v1/models":
@@ -227,7 +238,18 @@ class ModuQB2Handler(BaseHTTPRequestHandler):
             )
             return
         if path == "/v1/telemetry":
-            self._send_json(HTTPStatus.OK, thermal_log.sample())
+            self._send_json(
+                HTTPStatus.OK,
+                collect_5tier_telemetry(
+                    thermal_log.sample(),
+                    self.server.smart_queue,
+                    model_name=self.server.model_name,
+                    max_ctx=self.server.engine.max_ctx,
+                ),
+            )
+            return
+        if path == "/v1/queue/status":
+            self._send_json(HTTPStatus.OK, self.server.smart_queue.snapshot())
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown path: {path}"}})
 
@@ -244,7 +266,34 @@ class ModuQB2Handler(BaseHTTPRequestHandler):
         if path == "/v1/messages":
             self._handle_anthropic_messages(body)
             return
+        if path == "/v1/prefix/warmup":
+            self._handle_prefix_warmup(body)
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Unknown path: {path}"}})
+
+    def _handle_prefix_warmup(self, body: dict[str, Any]) -> None:
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": "messages must be a non-empty list"}})
+            return
+        prompt_ids = self.server.tokenizer.format_chat(messages, add_generation_prompt=True, thinking=False)
+        req_id = f"warm-{uuid.uuid4().hex[:12]}"
+        with self.server.smart_queue.acquire(req_id, prompt_ids, is_warmup=True) as lease:
+            stats: dict[str, Any] = {}
+            for kind, val in self.server.engine.generate_stream(prompt_ids, max_tokens=1, temperature=0.0):
+                if kind == "done":
+                    stats = val
+            lease.prefill_ms = float(stats.get("prefill_ms", 0.0))
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "status": "warmed",
+                "lane": "PREFIX_WARMUP",
+                "prompt_tokens": len(prompt_ids),
+                "prefix_hash": lease.prefix_hash,
+                "timings": stats,
+            },
+        )
 
     def _run_generation(
         self,
@@ -259,32 +308,42 @@ class ModuQB2Handler(BaseHTTPRequestHandler):
         seed: int | None,
         thinking: bool,
         on_delta: Callable[[str], None] | None,
+        lane_hint: str | None = None,
     ) -> tuple[str, int, int, dict[str, Any]]:
         tok = self.server.tokenizer
         prompt_ids = tok.format_chat(messages, add_generation_prompt=True, thinking=thinking)
         emitted_ids: list[int] = []
         prev_text = ""
         stats: dict[str, Any] = {"finish_reason": "stop"}
-        for kind, val in self.server.engine.generate_stream(
-            prompt_ids,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            top_k=top_k,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            seed=seed,
-        ):
-            if kind == "tok":
-                emitted_ids.append(int(val))
-                cur_text = tok.decode(emitted_ids, skip_special=True)
-                delta = cur_text[len(prev_text) :]
-                if delta:
-                    prev_text = cur_text
-                    if on_delta is not None:
-                        on_delta(delta)
-            elif kind == "done":
-                stats = val
+        req_id = f"req-{uuid.uuid4().hex[:12]}"
+        with self.server.smart_queue.acquire(req_id, prompt_ids, lane_hint=lane_hint) as lease:
+            for kind, val in self.server.engine.generate_stream(
+                prompt_ids,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                seed=seed,
+            ):
+                if kind == "tok":
+                    emitted_ids.append(int(val))
+                    cur_text = tok.decode(emitted_ids, skip_special=True)
+                    delta = cur_text[len(prev_text) :]
+                    if delta:
+                        prev_text = cur_text
+                        if on_delta is not None:
+                            on_delta(delta)
+                elif kind == "done":
+                    stats = val
+            lease.completed_tokens = len(emitted_ids)
+            lease.prefill_ms = float(stats.get("prefill_ms", 0.0))
+            lease.decode_tps = float(stats.get("decode_tps", 0.0))
+            stats = dict(stats)
+            stats["queue_lane"] = lease.lane.name
+            stats["slot_id"] = lease.slot_id
+            stats["prefix_affinity_hit"] = lease.prefix_hit
         return prev_text, len(prompt_ids), len(emitted_ids), stats
 
     def _handle_openai_chat(self, body: dict[str, Any]) -> None:
