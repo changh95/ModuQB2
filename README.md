@@ -118,28 +118,8 @@ The topology planner also supports `1× P150a`, `QB2 4× Blackhole`, and `8× Bl
 </p>
 
 <p align="center">
-  <strong><a href="https://tenstorrent.com/en/hardware/tt-quietbox">BUY TT QuietBox 2</a></strong> — <strong>$9,999 USD</strong>
+  <strong><a href="https://tenstorrent.com/en/hardware/tt-quietbox">Buy TT QuietBox 2</a></strong>
 </p>
-
-| Category | Specification |
-| :--- | :--- |
-| **Model / Price** | **TT-QuietBox 2 (Blackhole)** (`TW-04003`) · **$9,999 USD** *(direct from Tenstorrent)* |
-| **AI Accelerators** | `2× Blackhole p300c` liquid-cooled cards (`4×` Blackhole ASICs, SKU `TC-03007 × 2`) |
-| **Tensix Cores & Clock** | `480` Tensix cores (`120` per chip, `240` per card) @ `1.35 GHz` AI clock |
-| **On-Chip SRAM** | `720 MB` total (`180 MB` per chip, `1.5 MB` per Tensix core) |
-| **Accelerator Memory** | `128 GB GDDR6` (`32 GB` per chip, `64 GB` per card) |
-| **Memory Bandwidth** | `2,048 GB/s` total (`1,024 GB/s` per card, `512 GB/s` per ASIC) |
-| **Chip Interconnect** | `800 Gbps` between any two ASICs · `1.6 Tbps` card-to-card (internal Samtec ARP6 cable) |
-| **Host CPU & Board** | `AMD Ryzen 7 9700X` (8-core, `3.8 GHz`, 65 W) · `ASRock B850M-C` (mATX) |
-| **System Memory** | `256 GB` (`4× 64 GB`) `DDR5-5600` UDIMM (CL46) |
-| **Storage** | `4 TB` WD Blue SN5000 NVMe SSD (PCIe Gen4 x4) |
-| **Operating System** | `Ubuntu 24.04 LTS` (pre-installed with Tenstorrent open-source stack) |
-| **Power Supply & Draw** | `1,600 W` Cooler Master V Platinum 1600 V2 · `320 W` idle · up to `1,300 W` max system (`1,100 W` cards) |
-| **Cooling & Acoustics** | Liquid + forced air · **`38 dBA`** under max load |
-| **Connectivity & I/O** | `1× HDMI`, `8× USB` (`1×` 3.2 Gen2 Type-A, `1×` 3.2 Gen2 Type-C, `2×` 3.2 Gen1, `4×` USB 2.0), Gigabit LAN, Wi-Fi 6 (`802.11ax`), Bluetooth `5.3` |
-| **Dimensions & Weight** | `15.6" × 9.1" × 17.8"` (`39.5 × 23.1 × 45.2 cm`) · `20 kg` (`44 lbs`) |
-
-Official product specifications: [docs.tenstorrent.com — TT-QuietBox 2 Specifications](https://docs.tenstorrent.com/systems/quietbox/quietbox-bh-2/specifications.html)
 
 ---
 
