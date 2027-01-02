@@ -14,14 +14,10 @@
 
 ### Ready to Run
 
-All four model families run 100% GDDR6-resident with native `B = 1..16/32` continuous batching on QuietBox 2 (`4× Blackhole P300c`, `1,350 MHz`, `0` thermal trips):
-
-| Model | Params / Architecture | `B=1` Decode | `B=8` Decode | Peak Batch / Long-Ctx Verified |
-| :--- | :--- | :---: | :---: | :--- |
-| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 748.5B (`40L`, `384E` top-6, MLA+DSA, `103 GiB` Engram) | **`135.1 tok/s`** *(DSpark-3)*<br>`95.0` *(no-spec)* | **`167.4 tok/s`** | `B=2` **`155.5`** *(Batched DSpark)*, `B=16` **`183.3`**, `B=32` **`213.2 tok/s`**; `GSM8K-50` `96%`, `HumanEval-10` `10/10`, `64K/128K NIAH` PASS |
-| [Inkling-2-Mini](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) | 26.4B (`24L→48` visits Looped, No-RoPE RelPos, ShortConv, SFPU `SITU`) | **`71.1 tok/s`** | **`152.7 tok/s`** | `100%` GDDR6 (`3,072` `BFP4_b` + `BFP8_b` dense), `B=1..8` bit-exact |
-| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) | 95.2B / 6.7B (`32` GDP Householder-3 + `8` Sparse MQA, `28×512E` SFPU `RELU2`) | **`83.9 tok/s`** | **`177.3 tok/s`** | `100%` GDDR6 (`14,336` `BFP4_b` `single_up` + `BFP8_b` dense), `bh_moe=2.47 ms` @ `B=1` |
-| [Hy4.1-flash](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF) | 220B + 63.4B Engram (`12` DSA Gated-MLA `kpool=4` + `30` SWA, `41×512E` top-16) | **`26.5 tok/s`** | **`85.0 tok/s`** | `100%` GDDR6 (`20,992` `BFP2_b` + `BFP8_b` dense + AVX512_BF16 MLA), lazy DDR5 Engram |
+- [DeepSeek-V4.1-Flash-1214](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF)
+- [Inkling-2-Mini](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+- [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF)
+- [Hy4.1-flash](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF)
 
 ### In Progress / Roadmap
 
